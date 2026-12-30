@@ -29,6 +29,7 @@ As a server in an agent's config:
 | --- | --- |
 | `<folder>` | each `.ts` / `.js` file in it is a tool: `clean.tool.ts` is `clean` |
 | `--config` | the servers whose tools programs may call, in the usual form (`mcpServers` with `command`, `args`, `env`, or `url`, `headers`) |
+| `--files` | a folder for programs: `tools.files.read`, `list` and `write`. Each write asks, except with `--write` |
 | `--programs` | offers `run_program`, too: the agent writes a program and has it run at once |
 | `--yes` | programs call every tool without asking |
 
@@ -65,6 +66,7 @@ export default async function clean({ repo }, dice, set) {
 | `show` | progress, or the status of a task |
 | `tools.github.…` | a tool of another server. Gives its data; throws when it fails |
 | `await tools.ci.next_event({ name, arguments?, after? })` | the next event of a server that has these. `after`: the event before, to miss none |
+| `tools.files.read({ path, from?, lines? })`, `list({ path?, deep? })`, `write({ path, text })` | the folder of `--files`, and nothing outside of it, also not by a link |
 
 **A tool that doesn't say it only reads waits for the user's yes** before a program can call it (`confirm`).
 
@@ -73,12 +75,13 @@ export default async function clean({ repo }, dice, set) {
 It takes connected clients and wires them up:
 
 ```ts
-import { openSandbox } from 'mcp-sandbox'
+import { folderTools, openSandbox } from 'mcp-sandbox'
 import { serveStdio } from '@modelcontextprotocol/server/stdio'
 
 const sandbox = await openSandbox({
   files: { 'clean.tool.ts': text },
   clients: { github: client }, // or { client, events } with an EventsClientExtension
+  own: [await folderTools('./data', { write: 'free' })], // or 'ask' (the default), 'never'
   programs: true,
   confirm: (name, input, tool) => tool?.annotations?.readOnlyHint !== true, // the default
 })
@@ -88,6 +91,17 @@ serveStdio(() => sandbox.server()) // or createMcpHandler(() => sandbox.server()
 
 `upstreamsOf(clients)` gives only the `tools` for `file.start(…)`, for a host that isn't an MCP server itself.
 
+## What the agent sees
+
+Never the tools of the other servers one by one: they are only there inside of programs. Its list stays this short:
+
+- **one tool for each file** in the folder,
+- **`run_program`**, whose description says how to call every tool,
+- **`find_tools`**, only when there are too many for that (more than 20,000 letters): it gives the schemas by words.
+
+Results stay in the sandbox, and only what the program returns gets into the agent's context. What the next program needs can
+wait in the folder.
+
 ## How a question works
 
 MCP asks in the middle of a call by ending it: the server gives back its questions and a state, the client answers and
@@ -95,7 +109,8 @@ calls again. A madmanscript run goes on just like that, from the start with the 
 run**, and the server remembers nothing: it may restart between question and answer (with a `key` of your own), and no
 tool is called twice. Clients from before 2026 are asked the old way, by the SDK.
 
-The state is signed but not encrypted: the client can read in it what the tools of others gave the program.
+The state is signed but not encrypted: the client can read in it what the tools and files gave the program. It may have
+500,000 letters: a program that reads much and asks then should ask first, or read with `from` and `lines`.
 
 ## Not there yet
 

@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client, InMemoryTransport, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { EventsClientExtension } from '@modelcontextprotocol/client/ext/events'
@@ -6,7 +8,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { TasksClientExtension } from '@modelcontextprotocol/client/ext/tasks'
 import { createMcpHandler, fromJsonSchema, McpServer } from '@modelcontextprotocol/server'
 import { EventsExtension } from '@modelcontextprotocol/server/ext/events'
-import { openSandbox, type SandboxOptions } from '../src/index.js'
+import { folderTools, openSandbox, type SandboxOptions } from '../src/index.js'
 
 const open: { close(): Promise<void> }[] = []
 afterEach(async () => {
@@ -257,3 +259,97 @@ test('the command serves a folder', async () => {
   const result = await client.callTool({ name: 'trip', arguments: { city: 'Kiel' } })
   expect(result.structuredContent).toEqual({ city: 'Kiel', people: 3, place: 'Old town walk' })
 }, 20_000)
+
+describe('a folder', () => {
+  /** With a file in it, and links that lead out of it. */
+  async function folder() {
+    const at = await mkdtemp(join(tmpdir(), 'mcp-sandbox-'))
+    open.push({ close: () => rm(at, { recursive: true, force: true }) })
+    await Bun.write(join(at, 'data/in/a.txt'), 'one\ntwo\nthree')
+    await writeFile(join(at, 'secret.txt'), 'secret')
+    await symlink(at, join(at, 'data/up'))
+    await symlink(join(at, 'secret.txt'), join(at, 'data/link.txt'))
+    await symlink(join(at, 'new.txt'), join(at, 'data/nowhere.txt'))
+    return { at, data: join(at, 'data') }
+  }
+  const run = (client: Client, body: string) =>
+    client.callTool({ name: 'run_program', arguments: { code: `export default async () => {\n${body}\n}` } })
+
+  test('is read, listed and written', async () => {
+    const { data } = await folder()
+    const { client } = await sandboxWith({ programs: true, own: [await folderTools(data, { write: 'free' })] })
+    expect((await client.listTools()).tools[0]!.description).toContain('tools.files.read(')
+    const body = `await tools.files.write({ path: 'out/b.json', text: '[1]' })
+      return { list: await tools.files.list({ deep: true }), some: await tools.files.read({ path: 'in/a.txt', from: 2, lines: 1 }) }`
+    expect((await run(client, body)).structuredContent).toEqual({
+      list: [
+        { path: 'in', folder: true },
+        { path: 'out', folder: true },
+        { path: 'in/a.txt', bytes: 13 },
+        { path: 'out/b.json', bytes: 3 },
+      ],
+      some: 'two',
+    })
+  })
+
+  test('is all that there is', async () => {
+    const { at, data } = await folder()
+    const { client } = await sandboxWith({ programs: true, own: [await folderTools(data, { write: 'free' })] })
+    for (const path of ['../secret.txt', '/etc/passwd', 'link.txt', 'up/secret.txt', 'in/../../secret.txt'])
+      expect(textOf(await run(client, `return await tools.files.read({ path: '${path}' })`))).toContain(
+        'outside of the folder',
+      )
+    for (const path of ['../new.txt', 'up/new.txt', 'nowhere.txt', 'link.txt'])
+      expect(textOf(await run(client, `return await tools.files.write({ path: '${path}', text: 'x' })`))).toContain(
+        'outside of the folder',
+      )
+    expect((await readdir(at)).sort()).toEqual(['data', 'secret.txt'])
+    expect(await Bun.file(join(at, 'secret.txt')).text()).toBe('secret')
+    expect(textOf(await run(client, `return await tools.files.read({ path: 'no.txt' })`))).toBe(
+      'line 2: "no.txt" is not there',
+    )
+  })
+
+  test('is only written in after a yes', async () => {
+    const { data } = await folder()
+    const own = [await folderTools(data)]
+    const asked: string[] = []
+    const answer = (action: string) => (one: Asked) => (asked.push(one.message), { action, content: {} })
+    const body = `await tools.files.read({ path: 'in/a.txt' })\nreturn await tools.files.write({ path: 'b.txt', text: 'x'.repeat(5000) })`
+    const { client: no } = await sandboxWith({ programs: true, own }, answer('decline'))
+    expect(textOf(await run(no, body))).toBe('line 3: files.write was declined')
+    expect(await Bun.file(join(data, 'b.txt')).exists()).toBe(false)
+    expect(asked).toHaveLength(1)
+    expect(asked[0]).toEndWith('letters in all)?')
+    const { client: yes } = await sandboxWith({ programs: true, own }, answer('accept'))
+    expect((await run(yes, body)).structuredContent).toEqual({ path: 'b.txt', bytes: 5000 })
+  })
+})
+
+test('with many tools an agent looks for them', async () => {
+  const many = () => {
+    const server = new McpServer({ name: 'many', version: '1.0.0' })
+    for (let i = 0; i < 200; i++)
+      server.registerTool(
+        `job_${i}`,
+        { description: `${i === 42 ? 'Starts an invoice' : 'Does something'} ${'.'.repeat(100)}` },
+        () => ({
+          content: [],
+        }),
+      )
+    return server
+  }
+  const { client } = await sandboxWith({
+    programs: true,
+    clients: { many: await connect(many), forge: await connect(forge) },
+  })
+  const { tools } = await client.listTools()
+  expect(tools.map(({ name }) => name)).toEqual(['find_tools', 'run_program'])
+  expect(tools[1]!.description!.length).toBeLessThan(12_000)
+  expect(tools[1]!.description).toContain('Ask find_tools')
+  const find = async (query: string) => textOf(await client.callTool({ name: 'find_tools', arguments: { query } }))
+  expect(await find('invoice')).toStartWith('- tools.many.job_42({"type":"object"')
+  expect(await find('close issues')).toStartWith('- tools.forge.close(')
+  expect(await find('something')).toContain('and 184 more')
+  expect(await find('zebra')).toStartWith('Nothing fits "zebra"')
+})

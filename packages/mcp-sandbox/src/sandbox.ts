@@ -16,16 +16,22 @@ import {
 } from '@modelcontextprotocol/server'
 import { declaresTasksExtension, InMemoryTaskStore, TasksExtension } from '@modelcontextprotocol/server/ext/tasks'
 import { CodeError, type FileRun, type RunEvent, type SavedRun } from 'madmanscript'
+import { findTools, toolsText } from './describe.js'
 import { type FileTool, fileTool } from './files.js'
 import { give, questionOf, type Reply } from './questions.js'
-import { type Upstream, type UpstreamTool, upstreamsOf } from './upstream.js'
+import { type Upstream, type Upstreams, type UpstreamTool, upstreamsOf } from './upstream.js'
 
 export interface SandboxOptions {
   /** Texts by file name: each is a tool. */
   files?: Readonly<Record<string, string>>
   /** Connected clients by the name a program calls them: `tools.github.…`. */
   clients?: Readonly<Record<string, Upstream>>
-  /** Offers `run_program`, too: an agent writes a file and has it run at once. */
+  /** Tools of the host's own beside these, such as `await folderTools('./data')`. */
+  own?: readonly Upstreams[]
+  /**
+   * Offers `run_program`, too: an agent writes a file and has it run at once. With so many tools that they can't all be
+   * described there, also `find_tools`.
+   */
   programs?: boolean
   /** Which calls of a program wait for the user's yes. By default those of tools that don't say they only read. */
   confirm?: (name: string, input: unknown, tool: UpstreamTool['tool'] | undefined) => boolean
@@ -56,8 +62,7 @@ interface Called {
 }
 
 const PROGRAM = 'run_program'
-/** Letters of the schemas in the description of `run_program`; beyond that a tool has only its name. */
-const DESCRIBED = 20_000
+const FIND = 'find_tools'
 /** Letters that a client has to carry for us. */
 const LARGEST_STATE = 500_000
 const TASK_MS = 24 * 60 * 60_000
@@ -79,16 +84,8 @@ function errorText(error: unknown): string {
 const ended = (run: FileRun): Promise<CallToolResult> =>
   run.result.then(resultOf, (error: unknown) => failed(errorText(error)))
 
-function programText(list: readonly UpstreamTool[]): string {
-  let left = DESCRIBED
-  const lines = list.map(({ name, tool }) => {
-    // An agent that doesn't know what comes back spends a first program on finding out.
-    const gives = tool.outputSchema ? ` Gives ${JSON.stringify(tool.outputSchema)}` : ''
-    const long = `- tools.${name}(${JSON.stringify(tool.inputSchema)}): ${tool.description ?? ''}${gives}`
-    left -= long.length
-    return left > 0 ? long : `- tools.${name}`
-  })
-  return `Runs a program you write, in a sandbox without files, network or imports, and gives back what it returns. Use it for work that takes many calls, or to keep large results out of your context. One TypeScript file:
+const programText = (tools: string) =>
+  `Runs a program you write, in a sandbox without network or imports, and gives back what it returns. Use it for work that takes many calls, or to keep large results out of your context. One TypeScript file:
 
 export default async function (input) {
   const issues = await tools.github.list_issues({ repo: input.repo })
@@ -98,12 +95,12 @@ export default async function (input) {
 }
 
 ask(message, fields) asks the user; fields are flat (string, number, integer, boolean, enum). show(text) tells how far it is. It may run again from its start with the answers it had: no clock and no Math.random. Always await tools.
-${lines.length ? `Tools, with the schema of their one argument:\n${lines.join('\n')}` : 'No tools are connected.'}`
-}
+${tools}`
 
 export async function openSandbox({
   files = {},
   clients = {},
+  own = [],
   programs = false,
   timeout = 5000,
   most = 1_000_000,
@@ -112,8 +109,13 @@ export async function openSandbox({
   confirm = (_name, _input, tool) => tool?.annotations?.readOnlyHint !== true,
 }: SandboxOptions): Promise<Sandbox> {
   const limits = { timeout, most }
-  const upstream = await upstreamsOf(clients)
-  const byName = new Map(upstream.list.map((one) => [one.name, one.tool]))
+  const all = [await upstreamsOf(clients), ...own]
+  const list = all.flatMap((one) => one.list)
+  const names = all.flatMap((one) => Object.keys(one.tools))
+  const twice = names.find((one, at) => names.indexOf(one) !== at)
+  if (twice) throw new Error(`two things are called tools.${twice}: give the client another name`)
+  const upstreamTools = Object.assign({}, ...all.map((one) => one.tools)) as Upstreams['tools']
+  const byName = new Map(list.map((one) => [one.name, one]))
   const tools: FileTool[] = []
   const problems: { file: string; message: string }[] = []
   for (const [file, text] of Object.entries(files)) {
@@ -138,9 +140,12 @@ export async function openSandbox({
     if (faults.length) throw new Error(faults.join('\n'))
     return tool.file.start(input, {
       set,
-      tools: upstream.tools,
+      tools: upstreamTools,
       // An event is only waited for.
-      confirm: (one, asked) => !one.endsWith('.next_event') && confirm(one, asked, byName.get(one)),
+      confirm: (one, asked) => {
+        const known = byName.get(one)
+        return !one.endsWith('.next_event') && !known?.free && confirm(one, asked, known?.tool)
+      },
       on,
       ...(saved && { saved }),
     })
@@ -214,7 +219,7 @@ export async function openSandbox({
   }
 
   function server(): McpServer {
-    const own = new McpServer(
+    const made = new McpServer(
       { name, version: '0.0.0' },
       { extensions: [tasks], requestState: { verify: codec.verify } },
     )
@@ -227,7 +232,7 @@ export async function openSandbox({
     }
     for (const tool of tools) {
       const { title, description, inputSchema, readOnly } = tool
-      own.registerTool(
+      made.registerTool(
         tool.name,
         {
           ...(title && { title }),
@@ -239,6 +244,23 @@ export async function openSandbox({
       )
     }
     if (programs) {
+      const { text: known, complete } = toolsText(list)
+      if (!complete) {
+        const schema = {
+          type: 'object',
+          properties: { query: { type: 'string', description: 'Words, such as "issues close", or a server\'s name' } },
+          required: ['query'],
+        }
+        made.registerTool(
+          FIND,
+          {
+            description: `Says how to call the tools that a program of ${PROGRAM} has: their schemas, by words.`,
+            inputSchema: fromJsonSchema<{ query: string }>(schema as never),
+            annotations: { readOnlyHint: true },
+          },
+          ({ query }) => ({ content: [{ type: 'text', text: findTools(list, query) }] }),
+        )
+      }
       const schema = {
         type: 'object',
         properties: {
@@ -247,10 +269,10 @@ export async function openSandbox({
         },
         required: ['code'],
       }
-      own.registerTool(
+      made.registerTool(
         PROGRAM,
         {
-          description: programText(upstream.list),
+          description: programText(known),
           inputSchema: fromJsonSchema<{ code: string; input?: Record<string, unknown> }>(schema as never),
         },
         async ({ code, input = {} }, ctx) => {
@@ -266,7 +288,7 @@ export async function openSandbox({
         },
       )
     }
-    return own
+    return made
   }
   return { server, tools, problems }
 }

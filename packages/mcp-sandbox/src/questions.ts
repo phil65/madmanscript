@@ -11,8 +11,14 @@ export interface Reply {
   content?: unknown
 }
 
-const messageOf = (open: Open) =>
-  open.type === 'ask' ? open.message : `Call ${open.name} with ${JSON.stringify(open.input)}?`
+/** Letters of an input that somebody shall say yes to. */
+const SHOWN = 1000
+function messageOf(open: Open): string {
+  if (open.type === 'ask') return open.message
+  const input = JSON.stringify(open.input)
+  const shown = input.length > SHOWN ? `${input.slice(0, SHOWN)} … (${input.length} letters in all)` : input
+  return `Call ${open.name} with ${shown}?`
+}
 
 /** `faults`: what was wrong with the answer before. */
 export function questionOf(open: Open, faults: readonly AnswerFault[] = []): Question {

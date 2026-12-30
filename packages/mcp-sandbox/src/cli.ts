@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
 /**
- * `mcp-sandbox <folder> [--config mcp.json] [--programs] [--yes]`: serves the files of a folder over stdio.
+ * `mcp-sandbox <folder> [--config mcp.json] [--files data] [--write] [--programs] [--yes]`: serves the
+ * programs of a folder over stdio.
  *
  * The config is the usual one: `{ "mcpServers": { "github": { "command": "…", "args": […] }, "mail": { "url": "…" } } }`.
+ * `--files` is a folder that programs can read and write in; each write asks, except with `--write`.
  * `--yes` lets programs call every tool without asking.
  */
 import { readdirSync } from 'node:fs'
@@ -12,6 +14,7 @@ import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/cli
 import { EventsClientExtension } from '@modelcontextprotocol/client/ext/events'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { serveStdio } from '@modelcontextprotocol/server/stdio'
+import { folderTools } from './folder.js'
 import { openSandbox } from './sandbox.js'
 
 interface ServerConfig {
@@ -24,7 +27,13 @@ interface ServerConfig {
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { config: { type: 'string' }, programs: { type: 'boolean' }, yes: { type: 'boolean' } },
+  options: {
+    config: { type: 'string' },
+    files: { type: 'string' },
+    write: { type: 'boolean' },
+    programs: { type: 'boolean' },
+    yes: { type: 'boolean' },
+  },
 })
 
 async function connect({ command, args = [], env, url, headers }: ServerConfig) {
@@ -58,6 +67,7 @@ const clients = Object.fromEntries(
 const sandbox = await openSandbox({
   files,
   clients,
+  ...(values.files && { own: [await folderTools(values.files, { write: values.write ? 'free' : 'ask' })] }),
   programs: values.programs,
   ...(values.yes && { confirm: () => false }),
 })

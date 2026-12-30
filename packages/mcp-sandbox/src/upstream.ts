@@ -10,6 +10,8 @@ export interface UpstreamTool {
   /** As a program writes it, behind `tools.`: `github.list_issues`. */
   name: string
   tool: McpTool
+  /** Whoever set it up has said yes for good: no call of it waits. */
+  free?: true
 }
 export interface Upstreams {
   tools: Tools
