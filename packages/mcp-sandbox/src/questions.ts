@@ -20,20 +20,32 @@ function messageOf(open: Open): string {
   return `Call ${open.name} with ${shown}?`
 }
 
+/** For a call: whether all others of this tool may go on, too. */
+const ALL = 'all'
+const allOf = (name: string) => ({
+  type: 'object',
+  properties: { [ALL]: { type: 'boolean', title: `Yes to all calls of ${name} in this run`, default: false } },
+})
+
 /** `faults`: what was wrong with the answer before. */
 export function questionOf(open: Open, faults: readonly AnswerFault[] = []): Question {
   const message = [messageOf(open), ...faults.map((fault) => `(${fault.message})`)].join('\n')
   // The fields of `ask` are what MCP allows here; only its types are written another way.
-  const schema = open.type === 'ask' ? open.schema : { type: 'object', properties: {} }
+  const schema = open.type === 'ask' ? open.schema : allOf(open.name)
   return { method: 'elicitation/create', params: { mode: 'form', message, requestedSchema: schema as Schema } }
 }
 
-/** What is wrong with it; then the question stays open. */
-export function give(run: FileRun, open: Open, { action, content }: Reply): AnswerFault[] {
+/** What is wrong with it; then the question stays open. `yes` gets the name of a tool that needs no more asking. */
+export function give(run: FileRun, open: Open, { action, content }: Reply, yes: Set<string>): AnswerFault[] {
   const { id } = open
+  if (action !== 'accept') {
+    run.decline(id)
+    return []
+  }
+  if (open.type === 'call') {
+    if ((content as Record<string, unknown> | undefined)?.[ALL] === true) yes.add(open.name)
+    return run.answer(id)
+  }
   // Where nothing was asked for, a yes is a yes, whatever a client sends along.
-  const isYes = open.type === 'call' || !Object.keys(open.fields).length
-  if (action === 'accept') return run.answer(id, isYes ? {} : (content ?? {}))
-  run.decline(id)
-  return []
+  return run.answer(id, Object.keys(open.fields).length ? (content ?? {}) : {})
 }

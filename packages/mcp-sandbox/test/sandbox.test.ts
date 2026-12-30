@@ -9,6 +9,7 @@ import { TasksClientExtension } from '@modelcontextprotocol/client/ext/tasks'
 import { createMcpHandler, fromJsonSchema, McpServer } from '@modelcontextprotocol/server'
 import { EventsExtension } from '@modelcontextprotocol/server/ext/events'
 import { Kept } from '../src/kept.js'
+import { fits } from '../src/policy.js'
 import { folderTools, openSandbox, type SandboxOptions } from '../src/index.js'
 
 const open: { close(): Promise<void> }[] = []
@@ -311,19 +312,96 @@ describe('a folder', () => {
     )
   })
 
-  test('is only written in after a yes', async () => {
+  test('gets new files at once, and replaces one only after a yes', async () => {
     const { data } = await folder()
     const own = [await folderTools(data)]
     const asked: string[] = []
     const answer = (action: string) => (one: Asked) => (asked.push(one.message), { action, content: {} })
-    const body = `await tools.files.read({ path: 'in/a.txt' })\nreturn await tools.files.write({ path: 'b.txt', text: 'x'.repeat(5000) })`
+    const write = (more: string) => `return await tools.files.write({ path: 'b.txt', text: 'x'.repeat(5000)${more} })`
     const { client: no } = await sandboxWith({ programs: true, own }, answer('decline'))
-    expect(textOf(await run(no, body))).toBe('line 3: files.write was declined')
-    expect(await Bun.file(join(data, 'b.txt')).exists()).toBe(false)
+    expect((await run(no, write(''))).structuredContent).toEqual({ path: 'b.txt', bytes: 5000 })
+    expect(textOf(await run(no, write('')))).toStartWith('line 2: "b.txt" is there already: replace: true')
+    expect(asked).toEqual([])
+    await writeFile(join(data, 'b.txt'), 'mine')
+    expect(textOf(await run(no, write(', replace: true')))).toBe('line 2: files.write was declined')
+    expect(await Bun.file(join(data, 'b.txt')).text()).toBe('mine')
     expect(asked).toHaveLength(1)
     expect(asked[0]).toEndWith('letters in all)?')
     const { client: yes } = await sandboxWith({ programs: true, own }, answer('accept'))
-    expect((await run(yes, body)).structuredContent).toEqual({ path: 'b.txt', bytes: 5000 })
+    expect((await run(yes, write(', replace: true'))).structuredContent).toEqual({ path: 'b.txt', bytes: 5000 })
+  })
+})
+
+describe('a yes', () => {
+  const done: string[] = []
+  /** Mail: it is sent for good, though nothing is destroyed. */
+  function mail() {
+    const server = new McpServer({ name: 'mail', version: '1.0.0' })
+    const add = (name: string, annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean }) =>
+      server.registerTool(name, { description: `Does ${name}`, ...(annotations && { annotations }) }, () => {
+        done.push(name)
+        return { content: [{ type: 'text', text: name }] }
+      })
+    add('search', { readOnlyHint: true })
+    add('send_mail', { readOnlyHint: false, destructiveHint: false })
+    add('delete', { readOnlyHint: false, destructiveHint: true })
+    add('unsaid')
+    return server
+  }
+  const ALL = `export default async () => {
+    for (const name of ['search', 'send_mail', 'delete', 'unsaid']) await tools.mail[name]()
+  }`
+  const askedIn = async (options: Omit<SandboxOptions, 'clients'>, ask?: string[], code = ALL, all = false) => {
+    done.length = 0
+    const asked: string[] = []
+    const answers: Answers = ({ message }) => (
+      asked.push(message.split(' ')[1]!),
+      { action: 'accept', content: { all } }
+    )
+    const clients = { mail: { client: await connect(mail), ...(ask && { ask }) } }
+    const { client } = await sandboxWith({ programs: true, ...options, clients }, answers)
+    const result = await client.callTool({ name: 'run_program', arguments: { code } })
+    expect(result.isError).toBeFalsy()
+    return { asked, about: (await client.listTools()).tools[0]!.description! }
+  }
+
+  test('is needed for what may destroy something, or does not say', async () => {
+    const { asked, about } = await askedIn({})
+    expect(asked).toEqual(['mail.delete', 'mail.unsaid'])
+    expect(done).toEqual(['search', 'send_mail', 'delete', 'unsaid'])
+    // And the agent knows beforehand.
+    const marked = about
+      .split('\n')
+      .filter((line) => line.startsWith('- tools.') && line.endsWith('[asks the user first]'))
+    expect(marked.map((line) => /mail\.(\w+)/.exec(line)![1])).toEqual(['delete', 'unsaid'])
+  })
+
+  test('is needed for what the host names, whatever else holds', async () => {
+    const { asked, about } = await askedIn({ confirm: () => false }, ['send_*'])
+    expect(asked).toEqual(['mail.send_mail'])
+    expect(about).toMatch(/mail\.send_mail\(.*\[asks the user first\]/)
+    await expect(askedIn({}, ['sent_*'])).rejects.toThrow('mail has no tool "sent_*"; it has search, send_mail')
+  })
+
+  test('may count for all calls of a tool in this run, and only there', async () => {
+    const code = `export default async () => {
+      for (let i = 0; i < 20; i++) await tools.mail.delete()
+      await tools.mail.unsaid()
+    }`
+    expect((await askedIn({}, undefined, code, true)).asked).toEqual(['mail.delete', 'mail.unsaid'])
+    expect(done).toHaveLength(21)
+    expect((await askedIn({}, undefined, code.replace('20', '3'))).asked).toHaveLength(4)
+  })
+
+  test('is for names by a pattern', () => {
+    const names = ['send', 'send_mail', 'resend_mail', 'mail_send_now']
+    const by = (pattern: string) => names.filter((name) => fits(pattern, name))
+    expect(by('send')).toEqual(['send'])
+    expect(by('send*')).toEqual(['send', 'send_mail'])
+    expect(by('*send*')).toEqual(names)
+    expect(by('*_mail')).toEqual(['send_mail', 'resend_mail'])
+    expect(by('send*end')).toEqual([])
+    expect(by('m*send*w')).toEqual(['mail_send_now'])
   })
 })
 

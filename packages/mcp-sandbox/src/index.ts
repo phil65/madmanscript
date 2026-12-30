@@ -1,5 +1,6 @@
 export { openSandbox, type Sandbox, type SandboxOptions } from './sandbox.js'
-export { type Upstream, type UpstreamTool, type Upstreams, upstreamsOf } from './upstream.js'
+export { byLabel } from './policy.js'
+export { type ClientWith, type Upstream, type UpstreamTool, type Upstreams, upstreamsOf } from './upstream.js'
 export { type FolderOptions, folderTools } from './folder.js'
 export { type FileTool, fileTool } from './files.js'
 export { give, type Question, questionOf, type Reply } from './questions.js'

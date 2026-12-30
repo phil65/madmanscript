@@ -2,16 +2,24 @@
 import type { CallToolResult, Client, Tool as McpTool } from '@modelcontextprotocol/client'
 import type { EventsClientExtension } from '@modelcontextprotocol/client/ext/events'
 import { fail, type Tools } from 'madmanscript'
+import { fits } from './policy.js'
 
-/** A client that is connected, and its events extension if it has one. */
-export type Upstream = Client | { client: Client; events: EventsClientExtension }
+export interface ClientWith {
+  client: Client
+  /** The events extension that the client has: for `next_event`. */
+  events?: EventsClientExtension
+  /** Names of tools that always wait for a yes, whatever they say of themselves; `send_*` for all that begin like that. */
+  ask?: readonly string[]
+}
+/** A client that is connected. */
+export type Upstream = Client | ClientWith
 
 export interface UpstreamTool {
   /** As a program writes it, behind `tools.`: `github.list_issues`. */
   name: string
   tool: McpTool
-  /** Whoever set it up has said yes for good: no call of it waits. */
-  free?: true
+  /** Whether a call waits for the user's yes, for one that knows better than its labels. */
+  asks?: (input: unknown) => boolean
 }
 export interface Upstreams {
   tools: Tools
@@ -64,10 +72,16 @@ async function nextEvent(events: EventsClientExtension, { name, arguments: given
 export async function upstreamsOf(clients: Readonly<Record<string, Upstream>>): Promise<Upstreams> {
   const list: UpstreamTool[] = []
   const groups = Object.entries(clients).map(async ([server, given]) => {
-    const { client, events } = 'client' in given ? given : { client: given, events: undefined }
+    const { client, events, ask = [] }: ClientWith = 'client' in given ? given : { client: given }
+    const all = await allTools(client)
+    // Who wrote it relies on it: a wrong name must not go unseen.
+    const unknown = ask.find((pattern) => !all.some((tool) => fits(pattern, tool.name)))
+    if (unknown !== undefined)
+      throw new Error(`ask: ${server} has no tool "${unknown}"; it has ${all.map(({ name }) => name).join(', ')}`)
     const own: Record<string, (input: never) => unknown> = {}
-    for (const tool of await allTools(client)) {
-      list.push({ name: `${server}.${tool.name}`, tool })
+    for (const tool of all) {
+      const always = ask.some((pattern) => fits(pattern, tool.name))
+      list.push({ name: `${server}.${tool.name}`, tool, ...(always && { asks: () => true }) })
       own[tool.name] = async (input: Record<string, unknown> | undefined) => {
         const result = (await client.callTool({ name: tool.name, arguments: input ?? {} })) as CallToolResult
         if (result.isError) throw fail(textIn(result.content) || `${server}.${tool.name} failed`)

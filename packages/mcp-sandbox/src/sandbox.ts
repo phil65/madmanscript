@@ -16,9 +16,10 @@ import {
 } from '@modelcontextprotocol/server'
 import { declaresTasksExtension, InMemoryTaskStore, TasksExtension } from '@modelcontextprotocol/server/ext/tasks'
 import { CodeError, type FileRun, type RunEvent, type SavedRun } from 'madmanscript'
-import { findTools, toolsText } from './describe.js'
+import { ASKS, type Described, findTools, toolsText } from './describe.js'
 import { type FileTool, fileTool } from './files.js'
 import { Kept } from './kept.js'
+import { byLabel } from './policy.js'
 import { give, questionOf, type Reply } from './questions.js'
 import { type Upstream, type Upstreams, type UpstreamTool, upstreamsOf } from './upstream.js'
 
@@ -34,8 +35,11 @@ export interface SandboxOptions {
    * described there, also `find_tools`.
    */
   programs?: boolean
-  /** Which calls of a program wait for the user's yes. By default those of tools that don't say they only read. */
-  confirm?: (name: string, input: unknown, tool: UpstreamTool['tool'] | undefined) => boolean
+  /**
+   * Which calls of a program wait for the user's yes. By default those of tools that may destroy something, or don't say
+   * (`byLabel`). What the `ask` of a client names waits in any case.
+   */
+  confirm?: (tool: UpstreamTool['tool'], input: unknown, name: string) => boolean
   /** Milliseconds of computing in one go, and bytes of a result. */
   timeout?: number
   most?: number
@@ -63,6 +67,8 @@ interface State {
   call: string
   /** The run, or its name in `Kept`. */
   run: SavedRun | string
+  /** Tools that need no more asking in this run. */
+  yes: string[]
 }
 interface Called {
   tool: FileTool
@@ -102,7 +108,7 @@ export default async function (input) {
   return issues.length
 }
 
-ask(message, fields) asks the user; fields are flat (string, number, integer, boolean, enum). show(text) tells how far it is. It may run again from its start with the answers it had: no clock and no Math.random. Always await tools.
+ask(message, fields) asks the user; fields are flat (string, number, integer, boolean, enum). show(text) tells how far it is. It may run again from its start with the answers it had: no clock and no Math.random. Always await tools. A call of one marked ${ASKS} waits for a yes and throws without one: gather first what to change, and don't ask() for the same again.
 ${tools}`
 
 export async function openSandbox({
@@ -115,7 +121,7 @@ export async function openSandbox({
   state: where = 'here',
   key = crypto.getRandomValues(new Uint8Array(32)),
   name = 'mcp-sandbox',
-  confirm = (_name, _input, tool) => tool?.annotations?.readOnlyHint !== true,
+  confirm = byLabel,
 }: SandboxOptions): Promise<Sandbox> {
   const limits = { timeout, most }
   const all = [await upstreamsOf(clients), ...own]
@@ -125,6 +131,10 @@ export async function openSandbox({
   if (twice) throw new Error(`two things are called tools.${twice}: give the client another name`)
   const upstreamTools = Object.assign({}, ...all.map((one) => one.tools)) as Upstreams['tools']
   const byName = new Map(list.map((one) => [one.name, one]))
+  // What a rule of the host's own makes of an input, nobody can say before.
+  const described = list.map((one): Described => {
+    return { ...one, waits: one.asks ? one.asks(undefined) : confirm === byLabel && byLabel(one.tool) }
+  })
   const tools: FileTool[] = []
   const problems: { file: string; message: string }[] = []
   for (const [file, text] of Object.entries(files)) {
@@ -145,16 +155,22 @@ export async function openSandbox({
   const tasks = new TasksExtension(store)
 
   /** Throws an error for the caller when what it gave doesn't fit. */
-  function begin({ tool, given }: Called, on: (event: RunEvent) => void, saved?: SavedRun): FileRun {
+  function begin(
+    { tool, given }: Called,
+    yes: ReadonlySet<string>,
+    on: (event: RunEvent) => void,
+    saved?: SavedRun,
+  ): FileRun {
     const { input, set, faults } = tool.read(given)
     if (faults.length) throw new Error(faults.join('\n'))
     return tool.file.start(input, {
       set,
       tools: upstreamTools,
-      // An event is only waited for.
       confirm: (one, asked) => {
         const known = byName.get(one)
-        return !one.endsWith('.next_event') && !known?.free && confirm(one, asked, known?.tool)
+        // Only `next_event` isn't in the list: it just waits.
+        if (!known || yes.has(one)) return false
+        return known.asks ? known.asks(asked) : confirm(known.tool, asked, one)
       },
       on,
       ...(saved && { saved }),
@@ -171,8 +187,10 @@ export async function openSandbox({
       return failed('this question was answered already, or is too old: call the tool again from the beginning')
     const token = ctx.mcpReq._meta?.progressToken
     let progress = 0
+    const yes = new Set(state?.yes)
     const run = begin(
       called,
+      yes,
       (event) => {
         if (event.type !== 'show' || token === undefined) return
         const message = typeof event.data === 'string' ? event.data : JSON.stringify(event.data)
@@ -193,7 +211,7 @@ export async function openSandbox({
         const reply = replies[one.id]
         delete replies[one.id]
         if (!reply) continue
-        const wrong = give(run, one, reply)
+        const wrong = give(run, one, reply, yes)
         if (wrong.length) faults.set(one.id, wrong)
         else answered = true
       }
@@ -201,7 +219,7 @@ export async function openSandbox({
       const still = faults.size ? await run.turn() : open
       const told = where === 'here' ? kept.put(run.save()) : run.save()
       run.stop()
-      const requestState = await codec.mint({ call, run: told }, ctx)
+      const requestState = await codec.mint({ call, run: told, yes: [...yes] }, ctx)
       if (requestState.length > LARGEST_STATE) return failed('it got too much to go on after a question: ask earlier')
       const asked = still.map((one) => [one.id, inputRequired.elicit(questionOf(one, faults.get(one.id)).params)])
       return inputRequired({ inputRequests: Object.fromEntries(asked), requestState })
@@ -213,7 +231,8 @@ export async function openSandbox({
     const task = await tasks.create(ctx, { ttlMs: TASK_MS, pollIntervalMs: 1000 })
     const handle = store.handle(task.taskId)
     const follow = async (): Promise<void> => {
-      const run = begin(called, (event) => {
+      const yes = new Set<string>()
+      const run = begin(called, yes, (event) => {
         if (event.type === 'show' && typeof event.data === 'string') void handle.status(event.data)
       })
       handle.signal.addEventListener('abort', () => run.stop(), { once: true })
@@ -224,7 +243,7 @@ export async function openSandbox({
         const keyed = open.map((one) => [`${one.id}-${++asked}`, one] as const)
         const questions = keyed.map(([id, one]) => [id, questionOf(one, faults.get(one.id))])
         const answers = (await handle.requireInput(Object.fromEntries(questions))) as Record<string, Reply>
-        faults = new Map(keyed.map(([id, one]) => [one.id, give(run, one, answers[id] ?? { action: 'cancel' })]))
+        faults = new Map(keyed.map(([id, one]) => [one.id, give(run, one, answers[id] ?? { action: 'cancel' }, yes)]))
       }
       await handle.complete(await ended(run))
     }
@@ -258,7 +277,7 @@ export async function openSandbox({
       )
     }
     if (programs) {
-      const { text: known, complete } = toolsText(list)
+      const { text: known, complete } = toolsText(described)
       if (!complete) {
         const schema = {
           type: 'object',
@@ -272,7 +291,7 @@ export async function openSandbox({
             inputSchema: fromJsonSchema<{ query: string }>(schema as never),
             annotations: { readOnlyHint: true },
           },
-          ({ query }) => ({ content: [{ type: 'text', text: findTools(list, query) }] }),
+          ({ query }) => ({ content: [{ type: 'text', text: findTools(described, query) }] }),
         )
       }
       const schema = {

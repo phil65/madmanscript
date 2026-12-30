@@ -29,9 +29,9 @@ As a server in an agent's config:
 | --- | --- |
 | `<folder>` | each `.ts` / `.js` file in it is a tool: `clean.tool.ts` is `clean` |
 | `--config` | the servers whose tools programs may call, in the usual form (`mcpServers` with `command`, `args`, `env`, or `url`, `headers`) |
-| `--files` | a folder for programs: `tools.files.read`, `list` and `write`. Each write asks, except with `--write` |
+| `--files` | a folder for programs: `tools.files.read`, `list` and `write`. Replacing a file asks, except with `--write` |
 | `--programs` | offers `run_program`, too: the agent writes a program and has it run at once |
-| `--yes` | programs call every tool without asking |
+| `--yes` | no tool asks, except those named in `ask` ([below](#what-needs-a-yes)) |
 
 ## A file
 
@@ -66,24 +66,42 @@ export default async function clean({ repo }, dice, set) {
 | `show` | progress, or the status of a task |
 | `tools.github.…` | a tool of another server. Gives its data; throws when it fails |
 | `await tools.ci.next_event({ name, arguments?, after? })` | the next event of a server that has these. `after`: the event before, to miss none |
-| `tools.files.read({ path, from?, lines? })`, `list({ path?, deep? })`, `write({ path, text })` | the folder of `--files`, and nothing outside of it, also not by a link |
+| `tools.files.read({ path, from?, lines? })`, `list({ path?, deep? })`, `write({ path, text, replace? })` | the folder of `--files`, and nothing outside of it, also not by a link |
 
-**A tool that doesn't say it only reads waits for the user's yes** before a program can call it (`confirm`).
+## What needs a yes
+
+| A tool that | |
+| --- | --- |
+| only reads (`readOnlyHint`) | runs |
+| only adds something (`destructiveHint: false`) | runs |
+| may destroy something, or doesn't say | asks the user first |
+| is named in `ask` | asks the user first, whatever it says, also with `--yes` |
+
+**Only adding isn't always harmless**: a mail that is sent can't be taken back. And a tool says all this of itself. So name what
+you want to see first, beside its server in the config:
+
+```json
+{ "mcpServers": { "mail": { "command": "mail-mcp", "ask": ["send_*", "reply"] } } }
+```
+
+A name there that no tool has is an error at the start, so that a typing mistake doesn't go unseen. The question has a box
+**"Yes to all calls of … in this run"**. In the folder a new file is written at once, and replacing one asks. The agent
+sees which tools ask.
 
 ## In code
 
 It takes connected clients and wires them up:
 
 ```ts
-import { folderTools, openSandbox } from 'mcp-sandbox'
+import { byLabel, folderTools, openSandbox } from 'mcp-sandbox'
 import { serveStdio } from '@modelcontextprotocol/server/stdio'
 
 const sandbox = await openSandbox({
   files: { 'clean.tool.ts': text },
-  clients: { github: client }, // or { client, events } with an EventsClientExtension
+  clients: { github: client, mail: { client: other, events, ask: ['send_*'] } }, // events: an EventsClientExtension
   own: [await folderTools('./data', { write: 'free' })], // or 'ask' (the default), 'never'
   programs: true,
-  confirm: (name, input, tool) => tool?.annotations?.readOnlyHint !== true, // the default
+  confirm: byLabel, // the default; or (tool, input, name) => boolean
 })
 sandbox.problems // files that are no tools, and why
 serveStdio(() => sandbox.server()) // or createMcpHandler(() => sandbox.server())
@@ -125,7 +143,6 @@ An answer counts once, and for a day.
   nobody does it.
 - Waiting for an event keeps a call open. Without `meta.long` the client's time limit ends it.
 - When a server asks something itself while a program calls it, nobody hears it.
-- Many clients give up after 10 rounds of questions in one call (the default of MCP's SDK), and each call that waits for a yes
-  is one, unless they wait together (`Promise.all`). There is no "yes to all" yet: a loop that closes 20 issues needs
-  `confirm`, `--yes`, or a task.
+- Many clients give up after 10 rounds of questions in one call (the default of MCP's SDK). Each question is one, unless some
+  wait together (`Promise.all`); the box "yes to all" makes many of them one.
 - A file is read once, at the start.

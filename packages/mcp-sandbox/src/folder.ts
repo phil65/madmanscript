@@ -5,7 +5,10 @@ import { fail } from 'madmanscript'
 import type { Upstreams, UpstreamTool } from './upstream.js'
 
 export interface FolderOptions {
-  /** `ask` (the default): each write waits for the user's yes. `free`: none does. `never`: there is no `write`. */
+  /**
+   * `ask` (the default): a new file is written at once, and one that is there is only replaced after the user's yes.
+   * `free`: never asks. `never`: there is no `write`.
+   */
   write?: 'ask' | 'free' | 'never'
 }
 
@@ -106,14 +109,17 @@ export async function folderTools(folder: string, { write = 'ask' }: FolderOptio
       throw tell(given, error)
     }
   }
-  async function put({ path: given, text: content }: { path: string; text: string }) {
+  async function put({ path: given, text: content, replace }: { path: string; text: string; replace?: boolean }) {
     if (typeof content !== 'string') throw fail("text must be a text: { path: 'a.json', text: JSON.stringify(data) }")
     try {
       const place = await placeOf(given)
       await mkdir(dirname(place), { recursive: true })
-      await writeFile(place, content)
+      // Without `replace` it fails for one that is there, also when that has come up only now.
+      await writeFile(place, content, { flag: replace === true ? 'w' : 'wx' })
       return { path: nameOf(place), bytes: Buffer.byteLength(content) }
     } catch (error) {
+      if ((error as { code?: string }).code === 'EEXIST')
+        throw fail(`"${given}" is there already: replace: true puts the new text in its place, or take another name`)
       throw tell(given, error)
     }
   }
@@ -136,11 +142,11 @@ export async function folderTools(folder: string, { write = 'ask' }: FolderOptio
         : [
             describe(
               'write',
-              'Writes a text file, in the place of what is there. Good for large results that a later program needs. Gives { path, bytes }',
-              { path, text },
+              `Writes a new text file; with replace: true also in the place of one that is there${write === 'ask' ? ', which asks the user first' : ''}. Good for large results that a later program needs. Gives { path, bytes }`,
+              { path, text, replace: { type: 'boolean' } },
               ['path', 'text'],
               {
-                ...(write === 'free' && { free: true }),
+                asks: (input) => write === 'ask' && (input as { replace?: unknown } | undefined)?.replace === true,
               },
             ),
           ]),

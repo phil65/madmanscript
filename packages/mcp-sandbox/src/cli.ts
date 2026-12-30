@@ -4,8 +4,8 @@
  * programs of a folder over stdio.
  *
  * The config is the usual one: `{ "mcpServers": { "github": { "command": "…", "args": […] }, "mail": { "url": "…" } } }`.
- * `--files` is a folder that programs can read and write in; each write asks, except with `--write`.
- * `--yes` lets programs call every tool without asking.
+ * With `"ask": ["send_*"]` beside a command, these tools always ask. `--files` is a folder that programs can read and
+ * write in; replacing a file asks, except with `--write`. `--yes`: only the tools named in `ask` still ask.
  */
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -23,6 +23,8 @@ interface ServerConfig {
   env?: Record<string, string>
   url?: string
   headers?: Record<string, string>
+  /** Tools that always ask: `["send_*"]`. */
+  ask?: string[]
 }
 
 const { values, positionals } = parseArgs({
@@ -36,7 +38,7 @@ const { values, positionals } = parseArgs({
   },
 })
 
-async function connect({ command, args = [], env, url, headers }: ServerConfig) {
+async function connect({ command, args = [], env, url, headers, ask }: ServerConfig) {
   const events = new EventsClientExtension()
   const client = new Client(
     { name: 'mcp-sandbox', version: '0.0.0' },
@@ -48,7 +50,7 @@ async function connect({ command, args = [], env, url, headers }: ServerConfig) 
       ? new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } })
       : new StdioClientTransport({ command: command!, args, env: given }),
   )
-  return { client, events }
+  return { client, events, ask }
 }
 
 const [folder] = positionals
