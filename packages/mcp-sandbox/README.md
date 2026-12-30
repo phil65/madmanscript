@@ -105,16 +105,27 @@ wait in the folder.
 ## How a question works
 
 MCP asks in the middle of a call by ending it: the server gives back its questions and a state, the client answers and
-calls again. A madmanscript run goes on just like that, from the start with the answers it had. So **the state is the saved
-run**, and the server remembers nothing: it may restart between question and answer (with a `key` of your own), and no
-tool is called twice. Clients from before 2026 are asked the old way, by the SDK.
+calls again. A madmanscript run goes on just like that, from the start with all it was told before, so no tool is called
+twice. Clients from before 2026 are asked the old way, by the SDK.
 
-The state is signed but not encrypted: the client can read in it what the tools and files gave the program. It may have
-500,000 letters: a program that reads much and asks then should ask first, or read with `from` and `lines`.
+What it was told, such as everything the tools gave back, has to be somewhere in between (`state`):
+
+| | `here` (the default) | `client` |
+| --- | --- | --- |
+| Where | in the memory of the server; the client gets a name for it | with the question, signed |
+| How much | 200 million letters for all runs together | 500,000 letters for one |
+| The server ends before the answer | the question is lost | it goes on, also on another server with the same `key` |
+| The client can read what the tools gave | no | yes |
+
+An answer counts once, and for a day.
 
 ## Not there yet
 
-- Tasks live in memory: they are gone when the server ends. Their runs could be saved, but nobody does it.
+- Tasks and open questions live in memory: they are gone when the server ends. Their runs could be saved in a file, but
+  nobody does it.
 - Waiting for an event keeps a call open. Without `meta.long` the client's time limit ends it.
 - When a server asks something itself while a program calls it, nobody hears it.
+- Many clients give up after 10 rounds of questions in one call (the default of MCP's SDK), and each call that waits for a yes
+  is one, unless they wait together (`Promise.all`). There is no "yes to all" yet: a loop that closes 20 issues needs
+  `confirm`, `--yes`, or a task.
 - A file is read once, at the start.

@@ -2,8 +2,8 @@
  * Programs in one file as the tools of an MCP server. Inside they can call the tools of other servers and ask the user.
  *
  * MCP asks in the middle of a call by ending it: the client answers and calls again, and gets back a state it can't read
- * into (`requestState`). That is how our runs go on anyway, from the start with the answers so far. So the state is the
- * saved run, and this server remembers nothing between two calls.
+ * into (`requestState`). That is how our runs go on anyway, from the start with the answers so far. What a run was told so
+ * far may be large, so it stays here and the state is only a name for it; or it is the state, and no server has to remember.
  */
 import {
   type CallToolResult,
@@ -18,6 +18,7 @@ import { declaresTasksExtension, InMemoryTaskStore, TasksExtension } from '@mode
 import { CodeError, type FileRun, type RunEvent, type SavedRun } from 'madmanscript'
 import { findTools, toolsText } from './describe.js'
 import { type FileTool, fileTool } from './files.js'
+import { Kept } from './kept.js'
 import { give, questionOf, type Reply } from './questions.js'
 import { type Upstream, type Upstreams, type UpstreamTool, upstreamsOf } from './upstream.js'
 
@@ -38,7 +39,13 @@ export interface SandboxOptions {
   /** Milliseconds of computing in one go, and bytes of a result. */
   timeout?: number
   most?: number
-  /** At least 32 bytes that sign what a client keeps for us. By default new ones: then nothing goes on after a restart. */
+  /**
+   * Where a run is while it waits for an answer. `here` (the default): in the memory of this process, so it is lost with it.
+   * `client`: signed, with the question, for servers that remember nothing or are several; at most 500,000 letters, and the
+   * client can read what the tools gave.
+   */
+  state?: 'here' | 'client'
+  /** At least 32 bytes that sign the state; several servers need the same. By default new ones for each start. */
   key?: Uint8Array
   name?: string
 }
@@ -54,7 +61,8 @@ export interface Sandbox {
 interface State {
   /** What was called: the state of one call is none for another. */
   call: string
-  run: SavedRun
+  /** The run, or its name in `Kept`. */
+  run: SavedRun | string
 }
 interface Called {
   tool: FileTool
@@ -104,6 +112,7 @@ export async function openSandbox({
   programs = false,
   timeout = 5000,
   most = 1_000_000,
+  state: where = 'here',
   key = crypto.getRandomValues(new Uint8Array(32)),
   name = 'mcp-sandbox',
   confirm = (_name, _input, tool) => tool?.annotations?.readOnlyHint !== true,
@@ -131,6 +140,7 @@ export async function openSandbox({
   }
 
   const codec = createRequestStateCodec<State>({ key, ttlSeconds: TASK_MS / 1000 })
+  const kept = new Kept(TASK_MS)
   const store = new InMemoryTaskStore()
   const tasks = new TasksExtension(store)
 
@@ -156,6 +166,9 @@ export async function openSandbox({
     const call = JSON.stringify([called.tool.name, called.given])
     const state = ctx.mcpReq.requestState<State>()
     if (state && state.call !== call) return failed('these answers belong to another call')
+    const saved = typeof state?.run === 'string' ? kept.take(state.run) : state?.run
+    if (state && !saved)
+      return failed('this question was answered already, or is too old: call the tool again from the beginning')
     const token = ctx.mcpReq._meta?.progressToken
     let progress = 0
     const run = begin(
@@ -167,7 +180,7 @@ export async function openSandbox({
         // Who is gone hears nothing: the run ends by itself.
         void ctx.mcpReq.notify({ method: 'notifications/progress', params }).catch(() => undefined)
       },
-      state?.run,
+      saved,
     )
     ctx.mcpReq.signal.addEventListener('abort', () => run.stop(), { once: true })
     const replies = { ...ctx.mcpReq.inputResponses } as Record<string, Reply | undefined>
@@ -186,8 +199,9 @@ export async function openSandbox({
       }
       if (answered && !faults.size) continue
       const still = faults.size ? await run.turn() : open
-      const requestState = await codec.mint({ call, run: run.save() }, ctx)
+      const told = where === 'here' ? kept.put(run.save()) : run.save()
       run.stop()
+      const requestState = await codec.mint({ call, run: told }, ctx)
       if (requestState.length > LARGEST_STATE) return failed('it got too much to go on after a question: ask earlier')
       const asked = still.map((one) => [one.id, inputRequired.elicit(questionOf(one, faults.get(one.id)).params)])
       return inputRequired({ inputRequests: Object.fromEntries(asked), requestState })

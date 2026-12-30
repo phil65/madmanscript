@@ -57,8 +57,9 @@ Open: whether a click on something that was only shown should reach the program.
 **Built as a trial the same day** (`packages/mcp-sandbox`). What came out:
 
 - MCP (since 2026-07-28) asks in the middle of a call just as our runs go on: the server ends the call with its questions and
-  a state, the client answers and calls again, and the tool runs from its start. Our saved run is that state, so the server
-  remembers nothing. Replay was the right choice for this without anybody having planned it.
+  a state, the client answers and calls again, and the tool runs from its start. Our saved run can be that state, and then the
+  server remembers nothing. But it holds all that the tools gave, so by default it stays in the server and the state is a
+  name for it: this is mostly a local process (the owner's question, 2026-12-30). Replay was the right choice for this without anybody having planned it.
 - The fields of `ask` go into an elicitation as they are.
 - Events are a tool (`tools.ci.next_event`) and not a word of their own: the core didn't have to change. The event is in the
   saved run, with its cursor.

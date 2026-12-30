@@ -29,8 +29,11 @@ export function questionOf(open: Open, faults: readonly AnswerFault[] = []): Que
 }
 
 /** What is wrong with it; then the question stays open. */
-export function give(run: FileRun, { id }: Open, { action, content }: Reply): AnswerFault[] {
-  if (action === 'accept') return run.answer(id, content ?? {})
+export function give(run: FileRun, open: Open, { action, content }: Reply): AnswerFault[] {
+  const { id } = open
+  // Where nothing was asked for, a yes is a yes, whatever a client sends along.
+  const isYes = open.type === 'call' || !Object.keys(open.fields).length
+  if (action === 'accept') return run.answer(id, isYes ? {} : (content ?? {}))
   run.decline(id)
   return []
 }

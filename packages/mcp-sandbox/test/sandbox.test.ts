@@ -8,6 +8,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { TasksClientExtension } from '@modelcontextprotocol/client/ext/tasks'
 import { createMcpHandler, fromJsonSchema, McpServer } from '@modelcontextprotocol/server'
 import { EventsExtension } from '@modelcontextprotocol/server/ext/events'
+import { Kept } from '../src/kept.js'
 import { folderTools, openSandbox, type SandboxOptions } from '../src/index.js'
 
 const open: { close(): Promise<void> }[] = []
@@ -352,4 +353,63 @@ test('with many tools an agent looks for them', async () => {
   expect(await find('close issues')).toStartWith('- tools.forge.close(')
   expect(await find('something')).toContain('and 184 more')
   expect(await find('zebra')).toStartWith('Nothing fits "zebra"')
+})
+
+describe('while a question waits', () => {
+  const files = { 'clean.tool.ts': CLEAN }
+  const answers: Answers = () => ({ action: 'accept', content: { why: 'stale' } })
+  const large = `export default async () => {
+    const all = await Promise.all([1, 2].map(() => tools.files.read({ path: 'large.txt' })))
+    await ask('Go on?')
+    return all.join('').length
+  }`
+
+  test('a run may have got a lot: it stays here', async () => {
+    const at = await mkdtemp(join(tmpdir(), 'mcp-sandbox-'))
+    open.push({ close: () => rm(at, { recursive: true, force: true }) })
+    await writeFile(join(at, 'large.txt'), 'x'.repeat(800_000))
+    const own = [await folderTools(at)]
+    const call = { name: 'run_program', arguments: { code: large } }
+    const { client } = await sandboxWith({ programs: true, own }, answers)
+    expect(textOf(await client.callTool(call))).toBe('1600000')
+    const { client: other } = await sandboxWith({ programs: true, own, state: 'client' }, answers)
+    expect(textOf(await other.callTool(call))).toContain('ask earlier')
+  })
+
+  /** Two servers behind one address: each request goes to the other one. */
+  async function two(options: SandboxOptions) {
+    seen.length = 0
+    const clients = { forge: await connect(forge) }
+    const both = await Promise.all([1, 2].map(() => openSandbox({ files, clients, confirm: () => false, ...options })))
+    let turn = 0
+    return connect(() => both[turn++ % 2]!.server(), answers)
+  }
+
+  test('several servers can go on for each other when the client keeps it', async () => {
+    const client = await two({ state: 'client', key: new Uint8Array(32).fill(7) })
+    const result = await client.callTool({ name: 'clean', arguments: { repo: 'mine' } })
+    expect(result.structuredContent).toMatchObject({ closed: 2 })
+    expect(seen).toEqual(['list mine', 'close mine'])
+  })
+
+  test('another server knows nothing of what is kept here, and says so', async () => {
+    const client = await two({ key: new Uint8Array(32).fill(7) })
+    const result = await client.callTool({ name: 'clean', arguments: { repo: 'mine' } })
+    expect(textOf(result)).toContain('call the tool again from the beginning')
+    expect(seen).toEqual(['list mine'])
+  })
+
+  test('it is there once, for some time, and as long as there is room', async () => {
+    const run = (value: string) => ({ version: 0 as const, calls: [{ id: '1', name: 'a', input: null, value }] })
+    const kept = new Kept(50, 300)
+    const id = kept.put(run('one'))
+    expect(kept.take(id)).toEqual(run('one'))
+    expect(kept.take(id)).toBeUndefined()
+    const [first, second] = [kept.put(run('x'.repeat(100))), kept.put(run('y'.repeat(200)))]
+    expect(kept.take(first)).toBeUndefined()
+    expect(kept.take(second)).toEqual(run('y'.repeat(200)))
+    const old = kept.put(run('old'))
+    await Bun.sleep(60)
+    expect(kept.take(old)).toBeUndefined()
+  })
 })
