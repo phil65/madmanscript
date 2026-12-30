@@ -28,13 +28,27 @@ export interface Runner {
 /** What can't be sent to a worker: there `serveJobs` is given the same. */
 export type HostOptions = Pick<FileOptions, 'functions' | 'kinds' | 'refuse'>
 
-/** Lets so many through at once, the others in the order they came. */
+/** Lets so many through at once, the others in the order they came. Who is cancelled waits no longer. */
 export function gate(most: number) {
   let free = most
   const waiting: (() => void)[] = []
-  return async <T>(work: () => Promise<T>): Promise<T> => {
+  return async <T>(work: () => Promise<T>, signal?: Cancel): Promise<T> => {
+    signal?.throwIfAborted()
     if (free) free--
-    else await new Promise<void>((go) => waiting.push(go))
+    else
+      await new Promise<void>((resolve, reject) => {
+        const go = () => {
+          signal?.removeEventListener('abort', stop)
+          resolve()
+        }
+        const stop = () => {
+          signal!.removeEventListener('abort', stop)
+          waiting.splice(waiting.indexOf(go), 1)
+          reject(signal!.reason)
+        }
+        waiting.push(go)
+        signal?.addEventListener('abort', stop)
+      })
     try {
       return await work()
     } finally {
@@ -76,7 +90,7 @@ async function runJob(open: Opener, { text, items, set, ...limits }: Job, signal
 /** One after the other: programs in one thread take turns, and each would use up the time of the others. */
 export function here(open: Opener): Runner {
   const turn = gate(1)
-  return { atOnce: 1, run: (job, signal) => turn(() => runJob(open, job, signal)) }
+  return { atOnce: 1, run: (job, signal) => turn(() => runJob(open, job, signal), signal) }
 }
 
 /** A `Worker`, written out like `Signal`. */
@@ -143,14 +157,16 @@ export function workers(
       worker.addEventListener('message', onMessage)
       worker.addEventListener('error', onError)
       signal?.addEventListener('abort', onAbort)
-      if (job) worker.postMessage(job)
+      // It may have happened since the worker was ready.
+      if (signal?.aborted) end(signal.reason)
+      else if (closed) end(new Error('the workers are closed'))
+      else if (job) worker.postMessage(job)
     })
 
   return {
     atOnce: size,
     run: (job, signal) =>
       turn(async () => {
-        signal?.throwIfAborted()
         if (closed) throw new Error('the workers are closed')
         let worker = idle.pop()
         if (!worker) {
@@ -159,7 +175,7 @@ export function workers(
         }
         // The first job of a file reads it, too, and both have the time of a run.
         return ask(worker, job, 3 * job.timeout + grace, signal)
-      }),
+      }, signal),
     close: () => {
       closed = true
       for (const end of busy) end(new Error('the workers were closed'))

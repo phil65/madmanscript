@@ -2,7 +2,7 @@
 import { CodeError } from './code.js'
 import type { OpenFile } from './file.js'
 import { type Cancel, gate, type Runner } from './jobs.js'
-import { valuesOf } from './options.js'
+import { type OptionValues, valuesOf } from './options.js'
 import { type GraphNode, type GraphPlan, isFrom, partsOf } from './plan.js'
 import { checked, type Kinds, type Ports } from './ports.js'
 import { hashOf, type Store } from './store.js'
@@ -60,11 +60,12 @@ interface Checked {
   opened: ReadonlyMap<string, OpenFile>
   limits: { timeout: number; most: number }
   kinds: Kinds | undefined
+  refuse: Readonly<Record<string, string>> | undefined
 }
 type Ported = Record<string, unknown>
 
 export async function runGraph(
-  { plan, inputs, files, opened, limits, kinds }: Checked,
+  { plan, inputs, files, opened, limits, kinds, refuse }: Checked,
   input: unknown,
   {
     seed = 0,
@@ -116,8 +117,9 @@ export async function runGraph(
 
     const file = opened.get(node.file)!
     const text = files[node.file]!
-    const set = valuesOf(file.options, node.set)
-    const hash = store && (await hashOf(text))
+    // As JSON like all else, which knows only one zero.
+    const set = JSON.parse(JSON.stringify(valuesOf(file.options, node.set))) as OptionValues
+    const hash = store && (await hashOf(JSON.stringify([version, text, limits.most, refuse])))
     let failed = false
     const fail = (message: string, item?: number, by?: string, line?: number) => {
       failed = true
@@ -140,7 +142,7 @@ export async function runGraph(
       const cut = checked(file.input ?? {}, values, {})
       const input = JSON.stringify(cut.faults.length ? values : cut.value)
       const item = { input, seed: [seed, name, ...(at === undefined ? [] : [by ?? at])].join('/') }
-      const key = store && (await hashOf(JSON.stringify([version, hash, input, set, item.seed])))
+      const key = store && (await hashOf(JSON.stringify([hash, input, set, item.seed])))
       const result = key && (await store.get(key))
       if (result !== undefined) told.kept++
       return { item, ...(at !== undefined && { at }), ...(by !== undefined && { by }), key, result }

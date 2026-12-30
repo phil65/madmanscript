@@ -99,13 +99,16 @@ tables, the best of 4, load 13:
 | 100 | 8 | 0.19 s | 0.20 s |
 | 800 | 1 | 0.11 s | 0.12 s |
 
-- **It is only a try.** The file stands in a function, so what it declares is new for each item; the built-in things are frozen (some 10 ms
+- **It is only a try.** The file stands in a function, so what it declares is new for each item; the built-in things and the host's functions are frozen (some 10 ms
   a start, so it pays from about five items on); each item has dice, options and input of its own. If anything fails, all run singly, and
   that says item and line. So no error had to be told in a new way, and a wrong guess costs the time limit of one run at most.
-- **Files that use anything but the usual built-in things run singly** (`HARMLESS` in `src/generator.ts`): of `URL` and the like nobody has
-  looked up all that can be changed. The same goes for files with
-  `helpers`, and with an `import type` that isn't at the top.
-- What can still differ: the text of an error's `stack`, and how deep a function may call itself.
+- **What isn't clearly harmless runs singly, by its text** (`HARMLESS` and `NOTICING` in `src/generator.ts`): files that use other built-in
+  things, such as `URL`; that have `try`, for they could catch what the freezing throws, or ask whether something is frozen; and that have
+  `async`, `await` or promises, for those could go on when it is the turn of the next. The same goes for files with `helpers`, and with an
+  `import type` that isn't at the top. In a review Codex got wrong results out of the
+  first version by `try`, `isFrozen`, a promise, and a field put on a function of the host.
+- What is left: a file that puts such a name together while it runs (`Object['is' + 'Frozen']`) can still notice. It spoils only its
+  own results, but a store keeps them.
 - **For the houses it is worth nothing**: 24 starts of 30 ms each become 4, and fewer things run side by side. So it is an option and not
   the rule.
 - **Why a start is that slow: our own preparations.** An empty program takes 0.05 ms, with a single built-in thing changed 1 to 2 ms, for

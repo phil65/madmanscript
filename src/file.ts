@@ -132,6 +132,9 @@ export async function openFile(text: string, options: FileOptions, limits: RunOp
     if (!outputs) return result
     const { value, faults } = checked(outputs, result, { kinds, strict: true })
     held('gives', faults, 'what it gives back')
+    // Again, for the defaults are in it now.
+    if (new TextEncoder().encode(JSON.stringify(value)).length > options.most)
+      throw new CodeError(`it gives back more than ${options.most / 1000} kB`, undefined, 'run')
     return value
   }
   const settingsOf = (set: OptionValues) => {
@@ -145,8 +148,8 @@ export async function openFile(text: string, options: FileOptions, limits: RunOp
     meta,
     options: own,
     schema: schemaOf(own),
-    ...(inputs && { input: inputs }),
-    ...(outputs && { gives: outputs }),
+    ...(inputs && { input: structuredClone(inputs) }),
+    ...(outputs && { gives: structuredClone(outputs) }),
     get globals() {
       return generator.globals()
     },

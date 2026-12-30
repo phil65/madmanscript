@@ -100,7 +100,9 @@ export function checked(ports: Ports, given: unknown, { kinds, strict = false }:
       const items: Port = port.items
       return value.map((given: unknown, i) => {
         const one = given ?? items.default ?? null
-        return one === null && items.optional ? null : inside(items, one, `${path}[${i}]`, own)
+        if (one !== null) return inside(items, one, `${path}[${i}]`, own)
+        if (!items.optional) faults.push({ port: own, message: `${path}[${i}] is missing` })
+        return null
       })
     }
     const must = mustBe(port, value)

@@ -125,7 +125,8 @@ When the file declares `input` or `gives`, both are checked, and `input` gets it
 
 **Many small ones.** A start takes a millisecond or more, often longer than a small program itself. `file.together([{ input, seed }, …],
 { set })` makes a list in one start, each as `make` would, or gives back `undefined` when it can't: one fails, all need more than the
-time of one run, or the file uses or changes built-in things that could leave a trace for the next. Then `make` them one by one.
+time of one run, or it can't be sure that nothing is left for the next: files with `try`, `async` or promises, or that use or change unusual
+built-in things. (A file that hides such a name, as in `Object['is' + 'Frozen']`, can get other results this way.) Then `make` them one by one.
 
 ## Graphs
 
@@ -172,7 +173,7 @@ a graph. It throws a `GraphError` whose `faults` has everything that is wrong: `
 | --- | --- |
 | `seed?` | each node, and each item of `each`, gets one of its own from it |
 | `want?` | which of `gives`: only what those need is run |
-| `store?` | keeps results by a hash of file, input, options and seed: `memoryStore(letters)`, or anything with `get` and `set` |
+| `store?` | keeps results by a hash of file, input, options, seed, `most` and `refuse`: `memoryStore(letters)`, or anything with `get` and `set` |
 | `version?` | goes into that hash: another one when your `functions` or `kinds` changed |
 | `runner?` | where programs run; without one here, one after the other |
 | `batch?` | how many items of an `each` one start may make. For hundreds of tiny programs, where starting takes longer than running |

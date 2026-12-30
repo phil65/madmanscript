@@ -38,8 +38,10 @@ const unknown = (what: string, name: string, all: readonly string[]) => {
 }
 
 /** Opens all files and checks how they are joined. Throws a `GraphError` with everything that is wrong. */
-export async function openGraph(plan: GraphPlan, options: GraphOptions): Promise<Graph> {
-  const { files, timeout, most, ...host } = options
+export async function openGraph(given: GraphPlan, options: GraphOptions): Promise<Graph> {
+  const { timeout, most, ...host } = options
+  // Copies: what runs later is what was checked here.
+  const [plan, files] = [structuredClone(given), { ...options.files }]
   const faults: GraphFault[] = []
   const maybe: string[] = []
   if (!isRecord(plan) || !isRecord(plan.nodes) || !isRecord(plan.gives))
@@ -142,15 +144,16 @@ export async function openGraph(plan: GraphPlan, options: GraphOptions): Promise
   if (circle) faults.push({ message: `goes in a circle: ${circle.join(' needs ')}` })
   if (faults.length) throw new GraphError(faults)
   const checkedPlan = {
-    plan: structuredClone(plan),
+    plan,
     inputs,
     files,
     opened,
     limits: { timeout, most },
     kinds: host.kinds,
+    refuse: host.refuse,
   }
   return {
-    input: inputs,
+    input: structuredClone(inputs),
     gives,
     order,
     maybe,

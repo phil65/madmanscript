@@ -102,6 +102,24 @@ describe('what a file takes and gives', () => {
     await expect(file(input, 'export default () => ({ n: 1 })')).rejects.toThrow(message)
   })
 
+  test('has a size with its defaults, too', async () => {
+    const text = `const a = { type: 'string', default: '${'x'.repeat(40)}' }
+export const gives = { all: { type: 'array', items: { type: 'object', properties: { a } } } }
+export default () => ({ all: Array.from({ length: 20 }, () => ({})) })`
+    const own = await openFile(text, { ...LIMITS, most: 300 })
+    await expect(own.make({})).rejects.toThrow('it gives back more than 0.3 kB')
+    await expect(own.start({}).result).rejects.toThrow('it gives back more than 0.3 kB')
+    expect(await own.together([{ input: {} }, { input: {} }])).toBeUndefined()
+  })
+
+  test('has no gaps in a list, whatever the check of a kind says to null', async () => {
+    const own = await file(
+      "{ all: { type: 'array', items: { kind: 'even' } } }",
+      'export default ({ all }) => ({ n: 1 })',
+    )
+    await expect(own.make({ all: [2, null] })).rejects.toThrow('its input: all[1] is missing')
+  })
+
   test('says nothing about files without', async () => {
     const own = await openFile('export default (n) => n + 1', LIMITS)
     expect([await own.make(1), own.input, own.gives]).toEqual([2, undefined, undefined])
@@ -171,6 +189,8 @@ describe('whether one port fits another', () => {
       { type: 'integer', default: 4 },
       { type: 'string', optional: true },
       { type: 'integer', minimum: 0, optional: true },
+      { kind: 'even' },
+      { kind: 'even', optional: true },
     ]
     const values = [undefined, true, 0, 1, 3, 3.5, 4, 5, 8, -1, '', 'a', 'b', 'cc', 'long', '2026-12-30']
     const ports = [
@@ -185,13 +205,15 @@ describe('whether one port fits another', () => {
       for (const to of ports) {
         const { fits: how } = fits(from, to)
         for (const value of all) {
-          const given = checked({ it: from }, { it: value }, { strict: true })
+          const given = checked({ it: from }, { it: value }, { ...HOST, strict: true })
           // What is missing where it may be says nothing about the rest.
           if (given.faults.length || given.value.it === undefined) continue
-          const fine = !checked({ it: to }, given.value, {}).faults.length
+          const fine = !checked({ it: to }, given.value, HOST).faults.length
           const inside = JSON.stringify(given.value.it)
           if (how === 'yes' && !fine) throw new Error(`${JSON.stringify([from, to])} fits, but not ${inside}`)
-          if (how === 'no' && fine && !/^(\{\}|\[null\])$/.test(inside))
+          // A kind and anything else don't fit by their names, whatever the values.
+          const named = JSON.stringify([from, to]).includes('"kind"')
+          if (how === 'no' && !named && fine && !/^(\{\}|\[null\])$/.test(inside))
             throw new Error(`${JSON.stringify([from, to])} doesn't fit, but ${inside} does`)
         }
       }
@@ -291,6 +313,44 @@ describe('a graph', () => {
     expect(result!.report.nodes.sum).toEqual({ ran: 0, kept: 0, starts: 0, ms: 0 })
   })
 
+  test('keeps to what was checked, whatever becomes of the plan, the files and what it tells', async () => {
+    const [plan, files] = [structuredClone(PLAN), { ...FILES }]
+    const opening = openGraph(plan, { ...HOST, ...LIMITS, files })
+    ;(plan.nodes.grow as { set?: object }).set = { by: 9 }
+    files.sum = 'export default () => ({ sum: "anything" })'
+    const graph = await opening
+    files.grow = files.sum
+    ;(graph.input.count as { maximum: number }).maximum = 100
+    ;(graph.gives.sum as { type: string }).type = 'string'
+    expect((await graph.run({ count: 3 })).value.sum).toBe(6)
+    await expect(graph.run({ count: 10 })).rejects.toThrow('count must be a whole number from 0 up to 9')
+  })
+
+  test('takes nothing from the store that it would refuse itself', async () => {
+    const files = {
+      a: "export const gives = { a: { type: 'string' } }\nexport default () => ({ a: String(twice(1)).repeat(400) })",
+    }
+    const plan = { nodes: { a: { file: 'a' } }, gives: { a: 'a.a' } }
+    const store = memoryStore()
+    const run = async (options: object) =>
+      (await openGraph(plan, { ...HOST, ...LIMITS, files, ...options })).run({}, { store })
+    await run({})
+    await expect(run({ most: 300 })).rejects.toThrow('more than 0.3 kB')
+    await expect(run({ refuse: { twice: 'not here' } })).rejects.toThrow('not here')
+  })
+
+  test('knows only one zero', async () => {
+    const files = {
+      a: `export const options = { by: { type: 'number', minimum: -1, maximum: 1, default: 1 } }
+export const gives = { a: { type: 'boolean' } }
+export default (_, dice, set) => ({ a: Object.is(set.by, -0) })`,
+    }
+    for (const by of [0, -0]) {
+      const plan = { nodes: { a: { file: 'a', set: { by } } }, gives: { a: 'a.a' } }
+      expect((await (await openGraph(plan, { ...LIMITS, files })).run()).value).toEqual({ a: false })
+    }
+  })
+
   test('is the same with workers', async () => {
     const runner = pool()
     try {
@@ -336,6 +396,7 @@ export default function tiny({ n }, dice, set) { ${body} }`,
         '',
       ],
       ['nothing at all', 'return {}', ''],
+      ['no number', 'return { n: n === undefined || n > Infinity ? NaN : n }', ''],
       ['what the file keeps for itself', 'seen.push(n); return { n: seen.length }', 'const seen = []\n'],
       [
         'its options and dice',
@@ -360,17 +421,32 @@ export default function tiny({ n }, dice, set) { ${body} }`,
     test.each([
       ['a built-in thing is changed', 'Array.prototype.sum = (Array.prototype.sum ?? 0) + 1; return { n: [].sum }'],
       ['a function has a field of its own', '[].values().constructor.x ??= n; return { n: [].values().constructor.x }'],
-      [
-        'a promise is given something',
-        'const own = Object.getPrototypeOf(async () => {}); own.x = (own.x ?? 0) + 1; return { n: own.x }',
-      ],
+      ['a function of the host gets a field', 'twice.first ??= n; return { n: twice.first }'],
     ])('runs singly when %s', async (_, body) => {
       expect(await both(itemsOf(body))).toBe(33)
     })
-    test('runs singly when it uses what is not known to be harmless', async () => {
-      expect(await both(itemsOf('const { prototype: own } = URL; own.x = (own.x ?? 0) + 1; return { n: own.x }'))).toBe(
-        33,
-      )
+    // Nothing of these is frozen or tried: the text says enough.
+    test.each<[string, string, string?]>([
+      [
+        'a built-in thing nobody has looked at',
+        'const { prototype: own } = URL; own.x = (own.x ?? 0) + 1; return { n: own.x }',
+      ],
+      [
+        'something that goes on later',
+        'const own = { n }; later(own); return own',
+        'const later = async (own) => { await 0; await 0; own.n++ }\n',
+      ],
+      ['a promise by another way', 'const own = { n }; Array.fromAsync([0, 0]).then(() => { own.n++ }); return own'],
+      ['an error that is caught', 'try { Array.prototype.x = n; return { n: 1 } } catch { return { n: 2 } }'],
+      ['an error that is passed over', 'try { Array.prototype.x = n } finally { return { n: 2 } }'],
+      ['whether something is frozen', 'return { n: Object.isFrozen(Array.prototype) ? 1 : 2 }'],
+      ['the same by a text', "return { n: Object['isExtensible'](Array.prototype) ? 1 : 2 }"],
+      ['the stack of an error', "return { n: new Error('x').stack.length }"],
+    ])('is tried singly only: %s', async (...[, body, head]) => {
+      const files = itemsOf(body, head)
+      const file = await openFile(files.tiny, { ...HOST, ...LIMITS })
+      expect(await file.together([{ input: { n: 1 } }, { input: { n: 2 } }])).toBeUndefined()
+      expect(await both(files)).toBe(33)
     })
 
     test('tells the item and the line, and keeps what was made', async () => {
@@ -424,6 +500,59 @@ export default function tiny({ n }, dice, set) { ${body} }`,
     } finally {
       runner.close()
     }
+  })
+})
+
+describe('a worker', () => {
+  const job = { text: '', items: [], set: {}, timeout: 60_000, most: 1 }
+  /** One that does nothing by itself. */
+  const fake = () => {
+    const listeners = new Map<string, (event: unknown) => void>()
+    const sent: unknown[] = []
+    let ended = 0
+    return {
+      postMessage: (message: unknown) => void sent.push(message),
+      terminate: () => ended++,
+      addEventListener: (type: string, listener: (event: unknown) => void) => void listeners.set(type, listener),
+      removeEventListener: (type: string) => void listeners.delete(type),
+      ready: () => listeners.get('message')!({ data: { ready: true } }),
+      seen: () => [sent.length, ended],
+    }
+  }
+  /** Until it was started. */
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+  test('gets no job that was cancelled just as it was ready', async () => {
+    const [worker, stop] = [fake(), new AbortController()]
+    const run = workers(() => worker).run(job, stop.signal)
+    await turn()
+    worker.ready()
+    stop.abort(new Error('enough'))
+    await expect(run).rejects.toThrow('enough')
+    expect(worker.seen()).toEqual([0, 1])
+  })
+
+  test('is ended when all are closed just as it was ready', async () => {
+    const worker = fake()
+    const runner = workers(() => worker)
+    const run = runner.run(job)
+    await turn()
+    worker.ready()
+    runner.close()
+    await expect(run).rejects.toThrow('closed')
+    expect(worker.seen()).toEqual([0, 1])
+  })
+
+  test('is not waited for by a job that was cancelled', async () => {
+    const [worker, stop] = [fake(), new AbortController()]
+    const runner = workers(() => worker, { size: 1 })
+    const first = runner.run(job)
+    const second = runner.run(job, stop.signal)
+    await turn()
+    stop.abort(new Error('enough'))
+    await expect(second).rejects.toThrow('enough')
+    runner.close()
+    await expect(first).rejects.toThrow('closed')
   })
 })
 

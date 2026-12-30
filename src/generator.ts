@@ -13,6 +13,7 @@ import {
   lineOf,
   reader,
   type RunOptions,
+  wordsOf,
 } from './code.js'
 
 export interface Generator {
@@ -119,19 +120,25 @@ const BEFORE = `${STEADY} ${DICE}`
 
 /**
  * For many calls in one run. The file stands in a function, so that all it declares is new for each call; what is left are the
- * built-in things, and those are frozen, all that can be reached with `HARMLESS` or without any name. Whoever changes one fails then.
- * A set and not a list: into one of those the interpreter puts no prototype whose getters throw.
+ * built-in things and the functions of the host. Those are frozen, all that can be reached with these names or without any:
+ * whoever changes one fails then.
  */
 const HARMLESS =
-  'Object Array String Number Boolean BigInt Math JSON Map Set Promise Symbol Error TypeError RangeError SyntaxError ReferenceError EvalError URIError AggregateError parseInt parseFloat isNaN isFinite structuredClone console'.split(
+  'undefined NaN Infinity Object Array String Number Boolean BigInt Math JSON Map Set Symbol Error TypeError RangeError SyntaxError ReferenceError EvalError URIError AggregateError parseInt parseFloat isNaN isFinite structuredClone console'.split(
     ' ',
   )
-const FROZEN = oneLine(`(() => {
+/** A file with one of these could notice that, or go on when it is the turn of the next: it always runs singly. */
+const NOTICING =
+  'TryStatement isFrozen isSealed isExtensible getOwnPropertyDescriptor getOwnPropertyDescriptors stack async await AwaitExpression then fromAsync'.split(
+    ' ',
+  )
+/** A set and not a list: into one of those the interpreter puts no prototype whose getters throw. */
+const frozen = (names: readonly string[]) =>
+  oneLine(`(() => {
     const { getOwnPropertyDescriptor, getOwnPropertyNames, getOwnPropertySymbols, getPrototypeOf, freeze } = Object;
     const all = new Set([
       ...[[], new Map(), new Set(), ""].map((one) => one[Symbol.iterator]()), [].values().map((one) => one), "".matchAll(/a/g),
-      (function* () {})(), (async function* () {})(), function* () {}, async function* () {}, async () => {}, getPrototypeOf(/a/),
-      ${HARMLESS.join(', ')}]);
+      (function* () {})(), function* () {}, getPrototypeOf(/a/), ${names.join(', ')}]);
     for (const one of all) {
       if (one === null || (typeof one !== "object" && typeof one !== "function")) continue;
       all.add(getPrototypeOf(one));
@@ -254,8 +261,10 @@ export function extended(
   }
   let many: Code | undefined | null
   const forMany = (): Code | null => {
-    const own = Object.keys(functions ?? {})
-    if (helpers.length || !globalsOf(text).every((name) => HARMLESS.includes(name) || own.includes(name))) return null
+    const own = globalsOf(text).filter((name) => !HARMLESS.includes(name))
+    const words = wordsOf(text)
+    if (helpers.length || !own.every((name) => Object.hasOwn(functions ?? {}, name))) return null
+    if (NOTICING.some((word) => words.has(word))) return null
     try {
       const inside = text.replace(TYPES_FIRST, (types) => types.replace(/\S/g, ' '))
       return codeOf(inside, {
@@ -263,7 +272,7 @@ export function extended(
         most: options.most * TOGETHER,
         foreign: true,
         typescript: true,
-        before: `${STEADY} ${FROZEN} ${DICE_AT} const __file = async (__input, __dice, __settings) => { `,
+        before: `${STEADY} ${frozen([...HARMLESS, ...own])} ${DICE_AT} const __file = async (__input, __dice, __settings) => { `,
         after: `return ${main}(__input, __dice, __settings) }; const __made = []; for (let i = 0; i < __items.length; i++) __made.push(await __file(__items[i].input, __diceAt(i), __items[i].settings)); return __made`,
       })
     } catch {

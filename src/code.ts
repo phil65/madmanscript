@@ -146,6 +146,20 @@ const read = (source: string) => {
 /** The names a text takes from elsewhere; none when it can't be read. */
 export const globalsOf = (source: string): readonly string[] => read(source)?.globals ?? []
 
+/** Every text in what a program is made of: names, texts, the types of its nodes, and what is true of them, such as `async`. */
+export function wordsOf(source: string): ReadonlySet<string> {
+  const words = new Set<string>()
+  const open: unknown[] = [read(source)?.ast]
+  while (open.length) {
+    for (const [key, value] of Object.entries(open.pop() ?? {})) {
+      if (value === true) words.add(key)
+      else if (typeof value === 'string') words.add(value)
+      else if (typeof value === 'object') open.push(value)
+    }
+  }
+  return words
+}
+
 interface Node {
   type: string
   loc?: { start: { line: number } }
