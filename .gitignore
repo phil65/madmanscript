@@ -1,0 +1,8 @@
+/node_modules/
+/dist/
+/.cache/
+/out/
+*.tgz
+*.log
+.DS_Store
+__pycache__/

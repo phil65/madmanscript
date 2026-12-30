@@ -1,0 +1,55 @@
+# Writing a file
+
+**The ending says what kind of file it is** (`chair.prop.ts`, `night.pattern.ts`): what its function gets, and what it has
+to give back. The rest is the same for every kind:
+
+| Export | What it is |
+| --- | --- |
+| `meta` | what the file is: `about` in one line, and what its kind wants to know. Optional |
+| `options` | what can be set, by name, each with a default. Optional, at most 12 |
+| `default` | one function `(input, dice, set)` that gives back plain data |
+
+## Options
+
+A small part of JSON Schema, always with a `default`; `title` and `description` if you like. Write `as const` behind it.
+
+```ts
+export const options = {
+  floors: { type: 'integer', minimum: 1, maximum: 4, default: 2 },
+  pitch: { type: 'number', minimum: 0, maximum: 60, multipleOf: 5, default: 45 },
+  walls: { type: 'string', enum: ['brick', 'plaster'], default: 'brick' },
+  door: { type: 'string', format: 'color', default: '#7a4a2a' },
+  roof: { type: 'string', anyOf: [{ enum: ['mixed'] }, { format: 'color' }], default: 'mixed' },
+  garden: { type: 'boolean', default: true },
+} as const
+```
+
+## Chance
+
+`dice.between(name, from, to)`, `dice.whole(name, from, to)` (both ends included), `dice.pick(name, list)` and
+`dice.chance(name, share)`. Each decision has a name of its own: the same name is the same number, so one more decision
+changes none of the others.
+
+## Talking while it runs
+
+Only for files that do something, and only inside of the function. Where the host doesn't offer it, these names are unknown.
+
+- `const answer = await ask('How long?', { days: { type: 'integer', minimum: 1 } })`: waits; the values by field, or `null`
+  when nobody wants to answer. Always handle `null`. Without fields it is a yes (`{}`) or no (`null`).
+- `const status = show('Looking …')`, later `status.update('Found 3')`: a text (Markdown) or data. It doesn't wait.
+- `await tools.name(input)`: a tool of the host, with one input. It throws when it fails or is declined. Always `await` it.
+
+Fields are written like options, but may be free texts (`minLength`, `maxLength`, `format: 'date' | 'email' | 'uri'`),
+lists of choices (`{ type: 'array', items: { type: 'string', enum: […] } }`), have no default, or be `optional: true`.
+
+The program may be run again from its start with the answers it had. So decide only by the input, the options, the dice and
+what you were told: then it goes the same way.
+
+## What isn't there
+
+- No `import` and no `require`: all it needs is in the file. `import type` is fine, types are left out.
+- No clock, no `Math.random`, no timers, no network, no files.
+- No `enum`, decorators or `#private` fields; no `RegExp(…)`: write the expression between slashes.
+- Nothing is kept between calls.
+
+`console.log` is allowed and doesn't count.

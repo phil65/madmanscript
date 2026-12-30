@@ -1,0 +1,75 @@
+{
+  "name": "madmanscript",
+  "version": "0.0.0",
+  "description": "One-file programs for agents: they say what they are, run without any reach, and can ask and show things while they run",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/phil65/madmanscript.git"
+  },
+  "bugs": {
+    "url": "https://github.com/phil65/madmanscript/issues"
+  },
+  "engines": {
+    "bun": ">=1.5"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./options": {
+      "types": "./dist/declared.d.ts",
+      "import": "./dist/declared.js"
+    },
+    "./a2ui": {
+      "types": "./dist/a2ui.d.ts",
+      "import": "./dist/a2ui.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "docs/files.md",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && bun build src/index.ts src/declared.ts src/a2ui.ts --outdir dist --root src --target browser --format esm --packages external --dts",
+    "typecheck": "bun check --no-script",
+    "lint": "bun lint --no-script --max-warnings=0 src test scripts examples",
+    "fmt": "bun fmt --no-script src test scripts examples",
+    "fmt:check": "bun fmt --no-script --check src test scripts examples",
+    "test": "bun test",
+    "test:pack": "bun scripts/pack-smoke.ts",
+    "example": "bun examples/terminal.ts examples/trip.ask.ts"
+  },
+  "dependencies": {
+    "psychoscript": "^0.22.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0"
+  },
+  "keywords": [
+    "sandbox",
+    "agent",
+    "script",
+    "mcp",
+    "a2ui",
+    "human-in-the-loop"
+  ],
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "lib": [
+      "es2023",
+      "dom",
+      "dom.iterable"
+    ]
+  }
+}

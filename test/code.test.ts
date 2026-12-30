@@ -1,0 +1,60 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, test } from 'bun:test'
+import { codeOf, fail, type Functions, lazy } from '../src/index.js'
+
+const LIMITS = { timeout: 1000, most: 10_000 }
+const run = (source: string, functions: Functions, data?: Record<string, unknown>) =>
+  codeOf(source, LIMITS)({ functions, data })
+
+describe('a program without a file', () => {
+  test('calls functions, also in objects, and reads what is worked out only then', async () => {
+    let reads = 0
+    const functions: Functions = {
+      twice: (n: number) => n * 2,
+      house: { floors: lazy(() => ++reads), name: 'Home', walls: { add: (id: string) => `wall ${id}` } },
+    }
+    const { value, logs } = await run(
+      'console.log("hello")\nreturn [twice(size), house.name, house.walls.add("a")]',
+      functions,
+      { size: 4 },
+    )
+    expect({ value, logs, reads }).toEqual({ value: [8, 'Home', 'wall a'], logs: ['hello'], reads: 0 })
+    expect((await run('return house.floors', functions)).value).toBe(1)
+  })
+
+  test('gets what a function throws, with the line of the call', async () => {
+    const functions = {
+      stop: () => {
+        throw fail('not today')
+      },
+    }
+    expect((await run('try { stop() } catch (error) { return error.message }', functions)).value).toBe('not today')
+    await expect(run('const a = 1\nstop()', functions)).rejects.toMatchObject({ line: 2, kind: 'run' })
+  })
+
+  test('changes nothing of the host', async () => {
+    const list = [1]
+    await run('list.push(2)\nkeep(list)', { keep: (given: number[]) => given.push(3) }, { list })
+    expect(list).toEqual([1])
+  })
+})
+
+test('only one file knows the interpreter', () => {
+  const folder = join(import.meta.dir, '../src')
+  const knowing = readdirSync(folder).filter((name) =>
+    readFileSync(join(folder, name), 'utf8').includes("'psychoscript'"),
+  )
+  expect(knowing).toEqual(['code.ts'])
+})
+
+test('the options come without the interpreter', () => {
+  const transpiler = new Bun.Transpiler({ loader: 'ts' })
+  const loaded = (name: string): string[] =>
+    transpiler
+      .scanImports(readFileSync(join(import.meta.dir, '../src', name), 'utf8'))
+      .flatMap(({ path }) => (path.startsWith('./') ? loaded(path.replace(/\.js$/, '.ts')) : [path]))
+  expect(loaded('declared.ts')).toEqual([])
+  expect(loaded('a2ui.ts')).toEqual([])
+  expect(loaded('index.ts')).toContain('psychoscript')
+})

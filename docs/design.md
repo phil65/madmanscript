@@ -1,0 +1,53 @@
+# Design
+
+## Why
+
+formhouse, formmotion and contexter all run small programs that people and agents write, on
+[psychoscript](https://github.com/anomalyco/psychoscript). formmotion had a copy of formhouse's sandbox, which had grown
+apart from the original; contexter took it from a package about houses. This is that sandbox by itself (formhouse
+`src/sandbox`, 2026-12-30, with the host functions of formmotion's copy).
+
+## Decided
+
+- **One convention**: the ending is the contract, `meta`, `options` and one default function are the same everywhere. It
+  is formhouse's, which most kinds of files follow already.
+- **The interpreter is a detail.** Only `src/code.ts` knows it and none of its types are in ours (a test and the pack
+  check hold that), so that a change of interpreter stays in here. No plug-in system for engines: a second one is written
+  when somebody changes.
+- **What `meta` must hold is up to the kind** of file, not to this package.
+
+## Tried with
+
+Both in throwaway worktrees, with `src/sandbox` replaced by this package:
+
+- **formmotion**: all 485 tests, every snapshot byte for byte, on psychoscript 0.22 instead of 0.21.
+- **formhouse**: the 510 tests of its eight files that lean on programs most (rooms, options, script, style, workshop,
+  scenery, film, program), as fast as before where it was timed (`props`: 23 s with either). Not its whole suite. Five
+  tests in `entries.test.ts` fail as they should: they list by name what an entry loads, and that is this package now.
+  Its agent programs (`agent/program.ts`, `script.ts`, `carpentry.ts`) still build psychoscript's own objects, handed
+  through as `data` for the trial; they have to change to plain functions and `lazy`.
+
+## A run as events and answers
+
+The owner's idea (2026-12-30): front ends of any kind that interact with the sandbox, out of the box.
+
+- **JSON Schema is the core, A2UI a view on top.** A schema says what an answer must be, so the host checks it, any form can
+  draw it, and an agent can answer as well as a person. The fields are just what MCP's elicitation takes. `src/a2ui.ts`
+  turns any question into a form; the rest of the package doesn't know of it.
+- **Approvals and steps are one thing**: a tool call that waits for a yes. A step is a call of a tool, not a statement and
+  not one of the host's `functions`, which answer at once.
+- **Replay instead of snapshots.** psychoscript can save a waiting run as bytes, but only the same build can go on with
+  them, and its time limit counts the waiting. Our programs are repeatable anyway, so a run is given up when its time is
+  over and runs again with the answers it had. That needs nothing of the interpreter, and what is saved can be read. The
+  price: what it computed is computed again.
+- Answers are told in the order they came, each after the program had a turn. With several branches at once that is as good
+  as the same order; when a program still goes another way, the changed input of a call gives it away.
+- **Without anybody in front** the host decides: it declines a question, or answers `{}` for the defaults.
+
+Open: whether a click on something that was only shown should reach the program. Without that, `show` stays simple.
+
+## Next
+
+1. formmotion and formhouse could switch over, contexter could import from here. Not decided: the owner wants to look at the
+   API first.
+2. `needs` in `meta`, types for the editor, and a command that serves a folder of files as an MCP server.

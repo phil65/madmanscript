@@ -1,0 +1,3 @@
+[install]
+# Supply chain: only versions published at least 12 hours ago (43200s).
+minimumReleaseAge = 43200

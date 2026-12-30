@@ -1,0 +1,33 @@
+# AGENTS.md
+
+Programs in one file (`meta`, `options`, one default function), run without any reach. What it is for and what comes
+next: `docs/design.md`. The guide for who writes such files: `docs/files.md`.
+
+## Commands
+
+```bash
+bun install
+bun test
+bun run typecheck && bun run lint && bun run fmt
+bun run build       # dist/ with types
+bun run test:pack   # the packed file in an empty folder
+```
+
+## Layout
+
+- `src/code.ts`: runs a text (`codeOf`). **The only file that may import psychoscript**, and nothing of it gets into types.
+- `src/regexes.ts`: refuses regular expressions that could take forever; the interpreter can't stop one.
+- `src/generator.ts`: a file with exports and dice (`generatorOf`), the same result in every engine.
+- `src/options.ts`: what can be set, and the words for what is wrong with it. `src/file.ts`: all of it in one (`openFile`).
+- `src/declared.ts`: the entry `madmanscript/options`, which must not load the interpreter (a test holds that).
+- `src/run.ts`: a run that talks (`file.start`): events, answers, replay. `src/fields.ts`: what `ask` can ask for, just the
+  part of JSON Schema that MCP's elicitation takes. `src/a2ui.ts`: the entry `madmanscript/a2ui`, only data, imports only types.
+- `examples/`: a file that asks, and a front end in a terminal (`bun run example`).
+
+## Rules
+
+- Bun does everything; no `tsc`, no Node-only scripts. One runtime dependency. No `==` pins.
+- Errors are read by agents: say what is wrong **and what to write instead**, with the line.
+- It has to run in a browser, too: nothing of Node or Bun in `src`.
+- The README has the whole API: change it with the code.
+- User-visible changes get a line under `[Unreleased]` in `CHANGELOG.md`.
