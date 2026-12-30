@@ -50,12 +50,24 @@ Open: whether a click on something that was only shown should reach the program.
 
 1. formmotion and formhouse could switch over, contexter could import from here. Not decided: the owner wants to look at the
    API first.
-2. `needs` in `meta`, types for the editor, and a command that serves a folder of files as an MCP server.
+2. Use `packages/mcp-sandbox` with two or three real files for a week. Then types for the editor, and saved tasks.
 
-## Idea for later: a file as a small process in MCP
+## A file as a small process in MCP
 
-From talking with the owner (2026-12-30), who has parked this package and is not sure that it is worth a library; full MCP
-integration may be what makes it so. Nothing of this is built or decided.
+**Built as a trial the same day** (`packages/mcp-sandbox`). What came out:
+
+- MCP (since 2026-07-28) asks in the middle of a call just as our runs go on: the server ends the call with its questions and
+  a state, the client answers and calls again, and the tool runs from its start. Our saved run is that state, so the server
+  remembers nothing. Replay was the right choice for this without anybody having planned it.
+- The fields of `ask` go into an elicitation as they are.
+- Events are a tool (`tools.ci.next_event`) and not a word of their own: the core didn't have to change. The event is in the
+  saved run, with its cursor.
+- Not solved: tasks that survive a restart, and what starts a file by itself. Both need a place to keep runs.
+
+The thoughts before that:
+
+From talking with the owner (2026-12-30), who is not sure that this is worth a library; full MCP integration may be what
+makes it so.
 
 A run is close to an MCP task already: it takes a while, stops for input, and can go on later.
 

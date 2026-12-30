@@ -1,0 +1,22 @@
+{
+  "name": "mcp-sandbox",
+  "version": "0.0.0",
+  "private": true,
+  "description": "One-file programs as MCP tools: they call the tools of other MCP servers and ask the user, in a sandbox",
+  "license": "MIT",
+  "bin": {
+    "mcp-sandbox": "./src/cli.ts"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "madmanscript": "workspace:*"
+  },
+  "engines": {
+    "bun": ">=1.5"
+  }
+}

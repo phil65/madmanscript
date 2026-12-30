@@ -1,0 +1,259 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { join } from 'node:path'
+import { Client, InMemoryTransport, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
+import { EventsClientExtension } from '@modelcontextprotocol/client/ext/events'
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { TasksClientExtension } from '@modelcontextprotocol/client/ext/tasks'
+import { createMcpHandler, fromJsonSchema, McpServer } from '@modelcontextprotocol/server'
+import { EventsExtension } from '@modelcontextprotocol/server/ext/events'
+import { openSandbox, type SandboxOptions } from '../src/index.js'
+
+const open: { close(): Promise<void> }[] = []
+afterEach(async () => {
+  for (const one of open.splice(0).reverse()) await one.close()
+})
+
+type Asked = { message: string; requestedSchema?: unknown }
+type Reply = { action: 'accept' | 'decline'; content?: Record<string, never> }
+type Answers = (asked: Asked) => { action: string; content?: unknown }
+
+/** A client in front of a server in the same process. */
+async function connect(make: () => McpServer, answers?: Answers, extensions: never[] = []) {
+  const handler = createMcpHandler(make)
+  const client = new Client(
+    { name: 'test', version: '1.0.0' },
+    {
+      versionNegotiation: { mode: 'auto' },
+      ...(answers && { capabilities: { elicitation: { form: {} } } }),
+      extensions,
+    },
+  )
+  if (answers) client.setRequestHandler('elicitation/create', async ({ params }) => answers(params as Asked) as Reply)
+  await client.connect(
+    new StreamableHTTPClientTransport(new URL('http://test.local/mcp'), {
+      fetch: (url, init) => handler.fetch(new Request(url, init)),
+    }),
+  )
+  open.push(client)
+  return client
+}
+
+/** A forge with issues, one tool that only reads and one that doesn't. */
+const seen: string[] = []
+function forge() {
+  const server = new McpServer({ name: 'forge', version: '1.0.0' })
+  const repo = fromJsonSchema<{ repo: string }>({
+    type: 'object',
+    properties: { repo: { type: 'string' } },
+    required: ['repo'],
+  })
+  server.registerTool(
+    'list',
+    { description: 'Lists issues', inputSchema: repo, annotations: { readOnlyHint: true } },
+    ({ repo }) => {
+      seen.push(`list ${repo}`)
+      return { content: [{ type: 'text', text: '["old","new"]' }] }
+    },
+  )
+  const outputSchema = fromJsonSchema<{ closed: number }>({
+    type: 'object',
+    properties: { closed: { type: 'number' } },
+  })
+  server.registerTool('close', { description: 'Closes all issues', inputSchema: repo, outputSchema }, ({ repo }) => {
+    seen.push(`close ${repo}`)
+    if (repo === 'locked') return { content: [{ type: 'text', text: 'no rights' }], isError: true }
+    return { content: [], structuredContent: { closed: 2 } }
+  })
+  return server
+}
+
+const CLEAN = `
+export const meta = { about: 'Closes old issues', needs: ['forge.list'] } as const
+export const input = { repo: { type: 'string' } } as const
+export const options = { most: { type: 'integer', minimum: 1, maximum: 9, default: 5 } } as const
+export default async function clean({ repo }, dice, set) {
+  const issues = await tools.forge.list({ repo })
+  const go = await ask('Close ' + issues.length + '?', { why: { type: 'string', minLength: 3 } })
+  if (!go) return 'kept'
+  show('closing')
+  return { ...(await tools.forge.close({ repo })), why: go.why, most: set.most }
+}`
+
+async function sandboxWith(options: SandboxOptions, answers?: Answers, extensions: never[] = []) {
+  seen.length = 0
+  const sandbox = await openSandbox({ clients: { forge: await connect(forge) }, ...options })
+  return { sandbox, client: await connect(() => sandbox.server(), answers, extensions) }
+}
+const textOf = (result: unknown) => (result as { content: { text: string }[] }).content[0]!.text
+
+describe('a file as a tool', () => {
+  test('is listed with its input and options as one schema', async () => {
+    const { client } = await sandboxWith({ files: { 'clean.tool.ts': CLEAN } })
+    const [tool] = (await client.listTools()).tools
+    expect(tool).toMatchObject({
+      name: 'clean',
+      description: 'Closes old issues',
+      inputSchema: { type: 'object', properties: { repo: {}, most: { default: 5 } }, required: ['repo'] },
+    })
+  })
+
+  test('calls the tools of others, asks the user, and asks before it changes something', async () => {
+    const asked: Asked[] = []
+    const answers: Answers = (one) => {
+      asked.push(one)
+      return { action: 'accept', content: one.message.startsWith('Close') ? { why: 'stale' } : {} }
+    }
+    const { client } = await sandboxWith({ files: { 'clean.tool.ts': CLEAN } }, answers)
+    const progress: unknown[] = []
+    const result = await client.callTool(
+      { name: 'clean', arguments: { repo: 'mine', most: 3 } },
+      { onprogress: ({ message }) => progress.push(message) },
+    )
+    expect(result.structuredContent).toEqual({ closed: 2, why: 'stale', most: 3 })
+    expect(asked.map(({ message }) => message)).toEqual(['Close 2?', 'Call forge.close with {"repo":"mine"}?'])
+    expect(asked[0]!.requestedSchema).toEqual({
+      type: 'object',
+      properties: { why: { type: 'string', minLength: 3 } },
+      required: ['why'],
+    })
+    // Three rounds, each from the beginning, and yet nothing was called twice.
+    expect(seen).toEqual(['list mine', 'close mine'])
+    expect(progress).toContain('closing')
+  })
+
+  test('hears a no', async () => {
+    const { client } = await sandboxWith({ files: { 'clean.tool.ts': CLEAN } }, () => ({ action: 'decline' }))
+    expect(textOf(await client.callTool({ name: 'clean', arguments: { repo: 'mine' } }))).toBe('kept')
+    expect(seen).toEqual(['list mine'])
+  })
+
+  test('asks clients from before 2026, too', async () => {
+    const { sandbox } = await sandboxWith({ files: { 'clean.tool.ts': CLEAN }, confirm: () => false })
+    const client = new Client({ name: 'old', version: '1.0.0' }, { capabilities: { elicitation: { form: {} } } })
+    client.setRequestHandler('elicitation/create', () => ({ action: 'accept', content: { why: 'old client' } }))
+    const [here, there] = InMemoryTransport.createLinkedPair()
+    const server = sandbox.server()
+    await Promise.all([server.connect(there as never), client.connect(here)])
+    open.push(client)
+    const result = await client.callTool({ name: 'clean', arguments: { repo: 'mine' } })
+    expect(result.structuredContent).toMatchObject({ why: 'old client' })
+    expect(seen).toEqual(['list mine', 'close mine'])
+  })
+
+  test('tells what went wrong, with the line', async () => {
+    const answers: Answers = () => ({ action: 'accept', content: { why: 'stale' } })
+    const { client } = await sandboxWith({ files: { 'clean.tool.ts': CLEAN }, confirm: () => false }, answers)
+    const result = await client.callTool({ name: 'clean', arguments: { repo: 'locked' } })
+    expect([result.isError, textOf(result)]).toEqual([true, 'line 10: no rights'])
+  })
+
+  test('that is none is left out, with the reason', async () => {
+    const files = {
+      'a.tool.ts': 'export default () => 1',
+      'b.tool.ts': `export const meta = { about: 'x', needs: ['forge.burn'] }\nexport default () => 1`,
+      'c.tool.ts': `export const meta = { about: 'x' }\nexport const input = { n: { type: 'text' } }\nexport default () => 1`,
+    }
+    const { sandbox } = await sandboxWith({ files })
+    expect(sandbox.tools).toEqual([])
+    expect(sandbox.problems.map(({ message }) => message)).toEqual([
+      expect.stringContaining('meta = { about:'),
+      'it needs tools that nobody has: forge.burn',
+      expect.stringContaining('field "n": type must be'),
+    ])
+  })
+})
+
+test('an agent writes a program and has it run', async () => {
+  const { client } = await sandboxWith({ programs: true })
+  const [tool] = (await client.listTools()).tools
+  expect(tool!.description).toContain('tools.forge.list({"type":"object"')
+  expect(tool!.description).toContain('Closes all issues Gives {"type":"object"')
+  const code = `export default async ({ repos }) => {
+    const all = await Promise.all(repos.map((repo) => tools.forge.list({ repo })))
+    return all.flat().length
+  }`
+  const call = (text: string) =>
+    client.callTool({ name: 'run_program', arguments: { code: text, input: { repos: ['a', 'b'] } } })
+  expect(textOf(await call(code))).toBe('4')
+  expect(textOf(await call(code.replace('all.flat()', 'all.x.y')))).toStartWith('line 3: ')
+})
+
+test('a long one is a task: it goes on while nobody listens, and its question waits', async () => {
+  const text = `export const meta = { about: 'Waits', long: true }
+export default async () => {
+  show('thinking')
+  const { n } = await ask('How many?', { n: { type: 'integer', maximum: 5 } })
+  return n * 2
+}`
+  const tasks = new TasksClientExtension()
+  const { client } = await sandboxWith({ files: { 'wait.tool.ts': text } }, () => ({ action: 'cancel' }), [
+    tasks as never,
+  ])
+  expect((await client.listTools()).tools).toHaveLength(1)
+  const outcome = await tasks.callTool({ name: 'wait', arguments: {} })
+  if (outcome.kind !== 'task') throw new Error('no task')
+  const messages: string[] = []
+  const done = await tasks.waitFor(outcome.task.taskId, {
+    onUpdate: async (task) => {
+      if (task.status !== 'input_required') return
+      for (const [key, asked] of Object.entries(task.inputRequests)) {
+        const { message } = asked.params as Asked
+        if (messages.includes(message)) continue
+        messages.push(message)
+        // First an answer that doesn't fit.
+        const n = messages.length === 1 ? 9 : 4
+        await tasks.update(task.taskId, { [key]: { action: 'accept', content: { n } } })
+      }
+    },
+  })
+  expect(messages).toEqual(['How many?', 'How many?\n(n must be a whole number up to 5, got 9)'])
+  expect(done.status === 'completed' && textOf(done.result)).toBe('8')
+}, 20_000)
+
+test('a program waits for events of a server, one after the other', async () => {
+  const events = new EventsExtension()
+  const payloadSchema = fromJsonSchema<{ run: number }>({ type: 'object', properties: { run: { type: 'number' } } })
+  const failures = events.registerEvent('ci.failed', { emitOnly: true, description: 'A run failed', payloadSchema })
+  const extension = new EventsClientExtension()
+  const client = await connect(
+    () => new McpServer({ name: 'ci', version: '1.0.0' }, { extensions: [events] }),
+    undefined,
+    [extension as never],
+  )
+  const text = `export const meta = { about: 'Watches' }
+export default async () => {
+  const first = await tools.ci.next_event({ name: 'ci.failed' })
+  const second = await tools.ci.next_event({ name: 'ci.failed', after: first })
+  return [first.data.run, second.data.run]
+}`
+  const sandbox = await openSandbox({
+    files: { 'watch.tool.ts': text },
+    clients: { ci: { client, events: extension } },
+  })
+  const user = await connect(() => sandbox.server())
+  const result = user.callTool({ name: 'watch', arguments: {} })
+  await Bun.sleep(300)
+  await failures.emit({ eventId: 'r1', data: { run: 1 } })
+  await failures.emit({ eventId: 'r2', data: { run: 2 } })
+  expect(textOf(await result)).toBe('[1,2]')
+}, 20_000)
+
+test('the command serves a folder', async () => {
+  const root = join(import.meta.dir, '..')
+  const client = new Client(
+    { name: 'test', version: '1.0.0' },
+    { versionNegotiation: { mode: 'auto' }, capabilities: { elicitation: { form: {} } } },
+  )
+  client.setRequestHandler('elicitation/create', ({ params }) => ({
+    action: 'accept',
+    content: (params.message.startsWith('Which') ? { place: 'Old town walk' } : { people: 3 }) as Record<
+      string,
+      string | number
+    >,
+  }))
+  const args = [join(root, 'src/cli.ts'), join(root, 'examples')]
+  await client.connect(new StdioClientTransport({ command: 'bun', args, stderr: 'ignore' }))
+  open.push(client)
+  const result = await client.callTool({ name: 'trip', arguments: { city: 'Kiel' } })
+  expect(result.structuredContent).toEqual({ city: 'Kiel', people: 3, place: 'Old town walk' })
+}, 20_000)

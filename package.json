@@ -42,9 +42,9 @@
   "scripts": {
     "build": "rm -rf dist && bun build src/index.ts src/declared.ts src/a2ui.ts --outdir dist --root src --target browser --format esm --packages external --dts",
     "typecheck": "bun check --no-script",
-    "lint": "bun lint --no-script --max-warnings=0 src test scripts examples",
-    "fmt": "bun fmt --no-script src test scripts examples",
-    "fmt:check": "bun fmt --no-script --check src test scripts examples",
+    "lint": "bun lint --no-script --max-warnings=0 src test scripts examples packages",
+    "fmt": "bun fmt --no-script src test scripts examples packages",
+    "fmt:check": "bun fmt --no-script --check src test scripts examples packages",
     "test": "bun test",
     "test:pack": "bun scripts/pack-smoke.ts",
     "example": "bun examples/terminal.ts examples/trip.ask.ts"
@@ -71,5 +71,8 @@
       "dom",
       "dom.iterable"
     ]
-  }
+  },
+  "workspaces": [
+    "packages/*"
+  ]
 }

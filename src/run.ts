@@ -56,9 +56,17 @@ export interface StartOptions {
   saved?: SavedRun
 }
 
+/** What waits for `answer` or `decline`. */
+export type Open = Extract<RunEvent, { type: 'ask' | 'call' }>
+
 export interface Run {
   /** What the function of the file gives back. */
   readonly result: Promise<unknown>
+  /**
+   * For hosts that take turns, as a chat or MCP does: all that is open once the program does nothing but wait for answers;
+   * nothing when it is over. Answer them, then ask again.
+   */
+  turn(): Promise<Open[]>
   /** Answers a question, or lets a call go on. What is wrong with the answer comes back, and the question stays open. */
   answer(id: string, value?: unknown): AnswerFault[]
   /** No answer: `ask` gives null, a call fails. */
@@ -73,6 +81,8 @@ interface Call {
   input: unknown
   fields?: Fields
   outcome?: Outcome
+  /** How it was told, while somebody has to say something. */
+  open?: Open
   /** Set while it waits for a yes. */
   go?: () => void
   settled: Promise<Outcome>
@@ -82,21 +92,23 @@ interface Call {
 const ASK = 'ask'
 /** Of calls, and of what is shown. */
 const MOST = 1000
+/** Milliseconds without a further call. */
+const SETTLED = 10
 const SHOW_LIKE = "show('text') or show({ … }, { view: [ … ] })"
 
 /** Async with an await of their own: only then an error has the line of the call. */
 const wrapped = (name: string) => `async (input) => await __call(${JSON.stringify(name)}, input, new Error("").stack)`
-const written = (tools: Tools, path = ''): string =>
-  `{ ${Object.entries(tools)
-    .map(([name, one]) => {
-      const own = path + name
-      return `${JSON.stringify(name)}: ${typeof one === 'function' ? wrapped(own) : written(one, `${own}.`)}`
-    })
-    .join(', ')} }`
+/** As code, with a call for each; and each by its whole name, in which a name of the host's may have dots, too. */
+function written(tools: Tools, all: Map<string, Tool>, path = ''): string {
+  const fields = Object.entries(tools).map(([name, one]) => {
+    const own = path + name
+    if (typeof one !== 'function') return `${JSON.stringify(name)}: ${written(one, all, `${own}.`)}`
+    all.set(own, one)
+    return `${JSON.stringify(name)}: ${wrapped(own)}`
+  })
+  return `{ ${fields.join(', ')} }`
+}
 const TALK = `const ask = async (message, fields, more) => await __call("${ASK}", { message, fields, view: more?.view }, new Error("").stack); const show = (data, more) => { const id = __show(undefined, data, more?.view, new Error("").stack); return { update: (data) => { __show(id, data, undefined, new Error("").stack) } } };`
-
-const toolAt = (tools: Tools, name: string): Tool =>
-  name.split('.').reduce<Tool | Tools>((at, step) => (at as Tools)[step]!, tools) as Tool
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
@@ -116,7 +128,8 @@ export function startRun(
   { input, roll, settings, timeout }: Started,
   { tools = {}, confirm = () => false, on, saved }: StartOptions,
 ): Run {
-  const before = ` ${TALK} const tools = ${written(tools)};`
+  const byName = new Map<string, Tool>()
+  const before = ` ${TALK} const tools = ${written(tools, byName)};`
   const generator = extended(text, options, { before, functions: ['__call', '__show'] })
   const stopped = new AbortController()
   const calls = new Map<string, Call>()
@@ -140,6 +153,7 @@ export function startRun(
     if (call.outcome) return
     call.outcome = outcome
     delete call.go
+    delete call.open
     done.push(call)
     tell(`done ${call.id}`, { type: 'done', id: call.id, ...outcome })
     call.settle(outcome)
@@ -152,7 +166,7 @@ export function startRun(
   }
   const work = async (call: Call) => {
     try {
-      const value = await toolAt(tools, call.name)(call.input as never)
+      const value = await byName.get(call.name)!(call.input as never)
       finish(call, { value: plain(value, `what ${call.name} gives back`) })
     } catch (error) {
       finish(call, { error: error instanceof Error ? error.message : String(error) })
@@ -221,13 +235,18 @@ export function startRun(
         const { message, fields = {}, view } = own as { message: string; fields?: Fields; view?: View }
         one.fields = fields
         const question = { message, fields, schema: askSchemaOf(fields), ...(view && { view }) }
-        tell(`call ${id}`, { type: 'ask', id, ...question, ...from })
+        const event: Open = { type: 'ask', id, ...question, ...from }
+        if (!one.outcome) one.open = event
+        tell(`call ${id}`, event)
       } else {
         const waits = !one.outcome && !known && confirm(name, own)
-        tell(`call ${id}`, { type: 'call', id, name, input: own, ...(waits && { waits }), ...from })
+        const event: Open = { type: 'call', id, name, input: own, ...(waits && { waits }), ...from }
+        if (waits) one.open = event
+        tell(`call ${id}`, event)
         if (waits)
           one.go = () => {
             delete one.go
+            delete one.open
             void work(one)
           }
         else if (!known) void work(one)
@@ -271,7 +290,10 @@ export function startRun(
     }
   }
 
-  const result = drive()
+  let over = false
+  const result = drive().finally(() => {
+    over = true
+  })
   // Who only listens to events hears of it there; who awaits the result still gets it.
   result.catch(() => undefined)
   const openCall = (id: string): Call => {
@@ -279,8 +301,22 @@ export function startRun(
     if (!call) throw new Error(`there is no question or call "${id}"`)
     return call
   }
+  /** The program may be between two calls, or have been stopped in the middle by the time: so it has to stay like that for a moment. */
+  const turn = async (): Promise<Open[]> => {
+    let before = ''
+    while (!over) {
+      const all = [...calls.values()].filter(({ outcome }) => !outcome)
+      const open = all.flatMap((call) => call.open ?? [])
+      const now = `${calls.size} ${open.map(({ id }) => id).join()}`
+      if (open.length && open.length === all.length && now === before) return open
+      before = now
+      await new Promise((resolve) => setTimeout(resolve, SETTLED))
+    }
+    return []
+  }
   return {
     result,
+    turn,
     answer: (id, value) => {
       const call = openCall(id)
       if (call.outcome) return [{ message: 'it is answered already' }]

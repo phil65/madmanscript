@@ -242,3 +242,25 @@ describe('a saved run', () => {
     expect(await again.result).toEqual(['b', 'a'])
   })
 })
+
+test('takes turns: all that is open once it only waits', async () => {
+  const text = `export default async () => {
+    const [a, b] = await Promise.all([ask('A?'), tools.slow().then(() => ask('B?'))])
+    await ask('C?')
+    return [a, b]
+  }`
+  const run = (await openFile(text, LIMITS)).start(null, { tools: { slow: () => Bun.sleep(40) } })
+  const turns: string[][] = []
+  for (let open = await run.turn(); open.length; open = await run.turn()) {
+    turns.push(open.map((one) => (one.type === 'ask' ? one.message : one.name)))
+    for (const { id } of open) run.answer(id)
+  }
+  expect(turns).toEqual([['A?', 'B?'], ['C?']])
+  expect(await run.result).toEqual([{}, {}])
+})
+
+test('a tool may have dots in its name', async () => {
+  const text = `export default async () => await tools.git['log.short']('x')`
+  const run = (await openFile(text, LIMITS)).start(null, { tools: { git: { 'log.short': (given: string) => given } } })
+  expect(await run.result).toBe('x')
+})

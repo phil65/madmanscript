@@ -22,6 +22,8 @@ bun run test:pack   # the packed file in an empty folder
 - `src/declared.ts`: the entry `madmanscript/options`, which must not load the interpreter (a test holds that).
 - `src/run.ts`: a run that talks (`file.start`): events, answers, replay. `src/fields.ts`: what `ask` can ask for, just the
   part of JSON Schema that MCP's elicitation takes. `src/a2ui.ts`: the entry `madmanscript/a2ui`, only data, imports only types.
+- `packages/mcp-sandbox/`: a package of its own that uses the core as anybody would (`dist/`: run `bun run build` first). All of
+  MCP is there, nothing in the core. Its README has its whole API.
 - `examples/`: a file that asks, and a front end in a terminal (`bun run example`).
 
 ## Rules

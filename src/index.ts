@@ -25,6 +25,7 @@ export {
   type Signal,
 } from './code.js'
 export {
+  type Open,
   type Run as FileRun,
   type RunEvent,
   type SavedRun,
@@ -33,5 +34,14 @@ export {
   type Tools,
   type View,
 } from './run.js'
-export type { Answer, AnswerFault, AskSchema, Field, Fields } from './fields.js'
+export {
+  type Answer,
+  type AnswerFault,
+  answerFor,
+  type AskSchema,
+  askSchemaOf,
+  type Field,
+  type Fields,
+  wrongFields,
+} from './fields.js'
 export * from './declared.js'

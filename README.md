@@ -133,6 +133,7 @@ const run = file.start(input, { set, seed, timeout, tools, confirm, on, saved })
 | `run.result` | a promise of what the file gives back |
 | `run.answer(id, value?)` | answers a question, or lets a waiting call go on. Gives back what is wrong; then it stays open |
 | `run.decline(id)` | no answer: `ask` gives `null`, a call fails with "… was declined" |
+| `run.turn()` | for hosts that take turns: resolves with all open questions once the program only waits, with `[]` when it is over |
 | `run.save()` | all it was told so far, as plain JSON |
 | `run.stop()` | ends it |
 
@@ -209,7 +210,8 @@ The view of an `ask` needs buttons with the events `answer` (its `context` has t
 
 ## MCP
 
-There is no MCP in here, but the shapes are the same:
+**[packages/mcp-sandbox](packages/mcp-sandbox/README.md)** serves files as MCP tools, and gives them the tools and events of other
+servers. There is no MCP in the core, but the shapes are the same:
 
 - **An MCP server's tools as `tools`:** `{ [name]: (input) => client.callTool({ name, arguments: input }) }`.
 - **A question as an MCP elicitation:** `{ message: event.message, requestedSchema: event.schema }`.
@@ -253,5 +255,4 @@ types are in the API, so another interpreter could take its place. Why things ar
 ## Not there yet
 
 - Types for `ask`, `show`, `tools` and `dice` in an editor.
-- `needs` in `meta`: which tools a file wants, so that a host can say no before it runs.
-- A command that offers a folder of such files as an MCP server.
+- `needs` in `meta` (which tools a file wants) counts only in mcp-sandbox.
