@@ -288,7 +288,7 @@ describe('a graph', () => {
     const { faults, result } = await failing((await open(plan)).run({ count: 9 }))
     expect(faults).toEqual([{ node: 'grow', item: 7, line: 5, message: 'grow[7] (n7), grow line 5: seven' }])
     expect(result!.value).toEqual({ other: 3 })
-    expect(result!.report.nodes.sum).toEqual({ ran: 0, kept: 0, ms: 0 })
+    expect(result!.report.nodes.sum).toEqual({ ran: 0, kept: 0, starts: 0, ms: 0 })
   })
 
   test('is the same with workers', async () => {
@@ -302,6 +302,86 @@ describe('a graph', () => {
     } finally {
       runner.close()
     }
+  })
+
+  describe('with one start for many items', () => {
+    const itemsOf = (body: string, head = '') => ({
+      list: `export const gives = { items: { type: 'array', items: { type: 'integer' } } }
+export default () => ({ items: Array.from({ length: 30 }, (_, i) => i) })`,
+      tiny: `${head}export const input = { n: { type: 'integer' } }
+export const options = { by: { type: 'integer', minimum: 1, maximum: 3, default: 2 } }
+export const gives = { n: { type: 'number', optional: true }, more: { type: 'array', items: { type: 'number' }, optional: true } }
+export default function tiny({ n }, dice, set) { ${body} }`,
+    })
+    const plan = {
+      nodes: { list: { file: 'list' }, tiny: { file: 'tiny', each: 'n', input: { n: { from: 'list.items' } } } },
+      gives: { n: 'tiny.n', more: 'tiny.more' },
+    }
+    const both = async (files: Record<string, string>) => {
+      const graph = await openGraph(plan, { ...HOST, ...LIMITS, files })
+      const of = async (batch?: number) => {
+        const { value, report } = await graph.run({}, { ...(batch && { batch }) })
+        return { value: JSON.stringify(value), starts: report.nodes.tiny!.starts, ran: report.nodes.tiny!.ran }
+      }
+      const [single, many] = [await of(), await of(12)]
+      expect(many.value).toBe(single.value)
+      expect([single.starts, single.ran, many.ran]).toEqual([30, 30, 30])
+      return many.starts
+    }
+
+    test.each<[string, string, string]>([
+      [
+        'dice, options and functions of the host',
+        "return { n: twice(n) + dice.between('a', 0, set.by), more: [dice.whole('b', 1, 6), -0 * n] }",
+        '',
+      ],
+      ['nothing at all', 'return {}', ''],
+      ['what the file keeps for itself', 'seen.push(n); return { n: seen.length }', 'const seen = []\n'],
+      [
+        'its options and dice',
+        'set.by += 1; dice.more = (dice.more ?? 0) + 1; return { n: set.by * 10 + dice.more }',
+        '',
+      ],
+      [
+        'an expression that goes on',
+        "return { n: 'aaaa'.replace(all, 'b').length + (all.test('aa') ? 1 : 0) }",
+        'const all = /a/g\n',
+      ],
+      [
+        'types',
+        'const own: Size = { n }; return own',
+        "import type {\n  Size,\n} from 'x'\nimport type { B } from 'y'\n",
+      ],
+    ])('gives the same: %s', async (...[, body, head]) => {
+      expect(await both(itemsOf(body, head))).toBe(3)
+    })
+
+    // One try for each of the three, and then all of them singly.
+    test.each([
+      ['a built-in thing is changed', 'Array.prototype.sum = (Array.prototype.sum ?? 0) + 1; return { n: [].sum }'],
+      ['a function has a field of its own', '[].values().constructor.x ??= n; return { n: [].values().constructor.x }'],
+      [
+        'a promise is given something',
+        'const own = Object.getPrototypeOf(async () => {}); own.x = (own.x ?? 0) + 1; return { n: own.x }',
+      ],
+    ])('runs singly when %s', async (_, body) => {
+      expect(await both(itemsOf(body))).toBe(33)
+    })
+    test('runs singly when it uses what is not known to be harmless', async () => {
+      expect(await both(itemsOf('const { prototype: own } = URL; own.x = (own.x ?? 0) + 1; return { n: own.x }'))).toBe(
+        33,
+      )
+    })
+
+    test('tells the item and the line, and keeps what was made', async () => {
+      const files = itemsOf("if (n === 14) throw new Error('fourteen')\nreturn { n }")
+      const graph = await openGraph(plan, { ...HOST, ...LIMITS, files })
+      const store = memoryStore()
+      const { faults } = await failing(graph.run({}, { batch: 10, store }))
+      expect(faults).toEqual([{ node: 'tiny', item: 14, line: 4, message: 'tiny[14], tiny line 4: fourteen' }])
+      const { result } = await failing(graph.run({}, { batch: 10, store }))
+      expect(result!.report.nodes.tiny!.kept).toBeGreaterThanOrEqual(14)
+    })
   })
 
   const HANGING = {

@@ -3,7 +3,17 @@
  * it makes is only up to the input, the settings and the seed, in every engine: no clock, no chance but the dice, and each call begins
  * anew. It knows nothing of what the data are.
  */
-import { CodeError, codeOf, fail, type Functions, globalsOf, lineOf, reader, type RunOptions } from './code.js'
+import {
+  type Code,
+  CodeError,
+  codeOf,
+  fail,
+  type Functions,
+  globalsOf,
+  lineOf,
+  reader,
+  type RunOptions,
+} from './code.js'
 
 export interface Generator {
   /** What it exports by these names, those it has, from one run. */
@@ -17,6 +27,15 @@ export interface Generator {
    * `settings`, if there are any, are the third thing the function gets, `more` the fourth. `help` is called for the `helpers` of the file.
    */
   make(input: unknown, roll: (name: string) => number, options?: MakeSettings): Promise<unknown>
+  /**
+   * The same for many inputs in one go, which saves all but one start: that costs far more than a small program. It is only a try,
+   * with the time of one run for all: nothing comes back when one fails, or when it isn't sure that none leaves a trace for the next.
+   */
+  together(items: readonly Item[], options?: Pick<MakeSettings, 'settings' | 'signal'>): Promise<unknown[] | undefined>
+}
+export interface Item {
+  input: unknown
+  roll: (name: string) => number
 }
 interface MakeSettings extends RunOptions {
   settings?: Readonly<Record<string, unknown>>
@@ -97,6 +116,37 @@ const DICE = oneLine(`const __dice = {
     chance: (name, share) => __roll(name) < share,
   };`)
 const BEFORE = `${STEADY} ${DICE}`
+
+/**
+ * For many calls in one run. The file stands in a function, so that all it declares is new for each call; what is left are the
+ * built-in things, and those are frozen, all that can be reached with `HARMLESS` or without any name. Whoever changes one fails then.
+ * A set and not a list: into one of those the interpreter puts no prototype whose getters throw.
+ */
+const HARMLESS =
+  'Object Array String Number Boolean BigInt Math JSON Map Set Promise Symbol Error TypeError RangeError SyntaxError ReferenceError EvalError URIError AggregateError parseInt parseFloat isNaN isFinite structuredClone console'.split(
+    ' ',
+  )
+const FROZEN = oneLine(`(() => {
+    const { getOwnPropertyDescriptor, getOwnPropertyNames, getOwnPropertySymbols, getPrototypeOf, freeze } = Object;
+    const all = new Set([
+      ...[[], new Map(), new Set(), ""].map((one) => one[Symbol.iterator]()), [].values().map((one) => one), "".matchAll(/a/g),
+      (function* () {})(), (async function* () {})(), function* () {}, async function* () {}, async () => {}, getPrototypeOf(/a/),
+      ${HARMLESS.join(', ')}]);
+    for (const one of all) {
+      if (one === null || (typeof one !== "object" && typeof one !== "function")) continue;
+      all.add(getPrototypeOf(one));
+      for (const key of [...getOwnPropertyNames(one), ...getOwnPropertySymbols(one)]) {
+        const { value, get, set } = getOwnPropertyDescriptor(one, key);
+        all.add(value).add(get).add(set);
+      }
+      freeze(one);
+    }
+  })();`)
+const DICE_AT = `const __diceAt = (at) => { const __roll = (name) => __rollAt(at, name); ${DICE} return __dice };`
+/** Those a file begins with: they mean nothing, but can't stand in a function. */
+const TYPES_FIRST = /^(?:\s*import type [^'"`;]*['"][^'"\n]*['"];?)+/
+/** How many results of the largest size one run for many may give back. */
+const TOGETHER = 20
 
 /** Each notes where it was called: an error has its line by itself, but what is told later doesn't. */
 const helping = (names: readonly string[]) =>
@@ -198,6 +248,29 @@ export function extended(
     after,
   })
   if (!main) throw new CodeError(NO_FUNCTION, undefined, 'read')
+  const nameOf = (name: unknown) => {
+    if (typeof name === 'string' || typeof name === 'number') return String(name)
+    throw fail('the first thing dice take is a name of its own for each decision: dice.between("width", 6, 9)')
+  }
+  let many: Code | undefined | null
+  const forMany = (): Code | null => {
+    const own = Object.keys(functions ?? {})
+    if (helpers.length || !globalsOf(text).every((name) => HARMLESS.includes(name) || own.includes(name))) return null
+    try {
+      const inside = text.replace(TYPES_FIRST, (types) => types.replace(/\S/g, ' '))
+      return codeOf(inside, {
+        ...options,
+        most: options.most * TOGETHER,
+        foreign: true,
+        typescript: true,
+        before: `${STEADY} ${FROZEN} ${DICE_AT} const __file = async (__input, __dice, __settings) => { `,
+        after: `return ${main}(__input, __dice, __settings) }; const __made = []; for (let i = 0; i < __items.length; i++) __made.push(await __file(__items[i].input, __diceAt(i), __items[i].settings)); return __made`,
+      })
+    } catch {
+      // What only a whole file can have, such as an import further down.
+      return null
+    }
+  }
   const tooMuch = (what: string) => new CodeError(`${what} more than ${options.most / 1000} kB`, undefined, 'run')
   // What is refused stays refused, whatever the host calls its functions.
   const always = { ...functions, ...refusing({ ...REFUSED, ...refuse }) }
@@ -230,21 +303,37 @@ export function extended(
     globals: () => globalsOf(text),
     make: async (input, roll, { settings, more, help, functions: own, at, ...limits } = {}) => {
       at?.((stack) => code.lineIn(String(stack)))
-      const rolls = (name: unknown) => {
-        if (typeof name === 'string' || typeof name === 'number') return roll(String(name))
-        throw fail('the first thing dice take is a name of its own for each decision: dice.between("width", 6, 9)')
-      }
       const helped = (helper: unknown, name: unknown, fields: unknown, stack: unknown) =>
         help?.(String(helper), name, fields, code.lineIn(String(stack)))
       const { value, cut } = await code(
         {
-          functions: { ...always, ...own, __roll: rolls, __help: helped },
+          functions: { ...always, ...own, __roll: (name: unknown) => roll(nameOf(name)), __help: helped },
           data: { __asked: null, __input: input, __settings: settings, __more: more },
         },
         limits,
       )
       if (cut) throw tooMuch('it gives back')
       return value
+    },
+    together: async (items, { settings, signal } = {}) => {
+      many ??= many === null ? null : forMany()
+      if (!many) return undefined
+      const rollAt = (at: number, name: unknown) => items[at]!.roll(nameOf(name))
+      try {
+        const { value, cut } = await many(
+          {
+            functions: { ...always, __rollAt: rollAt },
+            data: { __items: items.map(({ input }) => ({ input, settings: { ...settings } })) },
+          },
+          { ...(signal && { signal }) },
+        )
+        const small = (one: unknown) => new TextEncoder().encode(JSON.stringify(one) ?? '').length <= options.most
+        return !cut && (value as unknown[]).every(small) ? (value as unknown[]) : undefined
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (error instanceof CodeError) return undefined
+        throw error
+      }
     },
   }
 }

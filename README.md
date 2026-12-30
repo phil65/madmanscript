@@ -106,6 +106,7 @@ const file = await openFile(text, options)
 | `file.globals` | the names it uses and doesn't declare |
 | `file.lineOf(name, field?)` | the line of a constant, for messages of your own |
 | `file.make(input, …)` | runs it and gives back the result |
+| `file.together(items, …)` | many in one start, if possible |
 | `file.start(input, …)` | runs it and lets it talk |
 
 ## Making data: `make`
@@ -121,6 +122,10 @@ own number for each name), `timeout`, `signal`, and `more` and `help` for hosts 
 
 When the file declares `input` or `gives`, both are checked, and `input` gets its defaults. What doesn't fit is a `CodeError` such as
 `its input: plot.width must be a number from 6, got 4`, with the line of the declaration. The same goes for `start`.
+
+**Many small ones.** A start takes a millisecond or more, often longer than a small program itself. `file.together([{ input, seed }, …],
+{ set })` makes a list in one start, each as `make` would, or gives back `undefined` when it can't: one fails, all need more than the
+time of one run, or the file uses or changes built-in things that could leave a trace for the next. Then `make` them one by one.
 
 ## Graphs
 
@@ -161,7 +166,7 @@ a graph. It throws a `GraphError` whose `faults` has everything that is wrong: `
 | `graph.input`, `graph.gives` | what it takes and gives, as of a file |
 | `graph.order` | the nodes, each after those it needs |
 | `graph.maybe` | what the schemas leave open, such as 0 to 100 into 0 to 50: that is checked while running |
-| `graph.run(input, …)` | `{ value, report }`; `report.nodes.house` is `{ ran: 1, kept: 23, ms: 40 }` |
+| `graph.run(input, …)` | `{ value, report }`; `report.nodes.house` is `{ ran: 1, kept: 23, starts: 1, ms: 40 }` |
 
 | Option of `run` | |
 | --- | --- |
@@ -170,6 +175,7 @@ a graph. It throws a `GraphError` whose `faults` has everything that is wrong: `
 | `store?` | keeps results by a hash of file, input, options and seed: `memoryStore(letters)`, or anything with `get` and `set` |
 | `version?` | goes into that hash: another one when your `functions` or `kinds` changed |
 | `runner?` | where programs run; without one here, one after the other |
+| `batch?` | how many items of an `each` one start may make. For hundreds of tiny programs, where starting takes longer than running |
 | `signal?` | cancels |
 
 When a program fails, the error says node, item and line (`house[2] (north-2), house.ts line 12: …`), and the rest is finished as far

@@ -3,14 +3,13 @@ import { CodeError, type Signal } from './code.js'
 import { type FileOptions, type OpenFile, openFile } from './file.js'
 import type { OptionValues } from './options.js'
 
-/** One program with one input: all it takes to run it anywhere. */
+/** One program, mostly with one input: all it takes to run it anywhere. */
 export interface Job {
   /** The file. */
   text: string
-  /** As JSON, and so is what comes back: it is the same whether it was handed over, kept, or made right here. */
-  input: string
+  /** `input` is JSON, and so is what comes back: it is the same whether it was handed over, kept, or made right here. */
+  items: readonly { input: string; seed: string }[]
   set: OptionValues
-  seed: string
   timeout: number
   most: number
 }
@@ -23,7 +22,8 @@ export interface Cancel extends Signal {
 export interface Runner {
   /** How many jobs it is given at a time. */
   readonly atOnce: number
-  run(job: Job, signal?: Cancel): Promise<string>
+  /** A result for each item. Fails with what a single one fails with; for several nothing may come back, then they come singly. */
+  run(job: Job, signal?: Cancel): Promise<string[] | undefined>
 }
 /** What can't be sent to a worker: there `serveJobs` is given the same. */
 export type HostOptions = Pick<FileOptions, 'functions' | 'kinds' | 'refuse'>
@@ -61,9 +61,16 @@ export function opener(host: HostOptions): Opener {
   }
 }
 
-async function runJob(open: Opener, { text, input, set, seed, ...limits }: Job, signal?: Signal): Promise<string> {
+async function runJob(open: Opener, { text, items, set, ...limits }: Job, signal?: Signal) {
   const file = await open(text, limits)
-  return JSON.stringify(await file.make(JSON.parse(input), { set, seed, ...(signal && { signal }) })) ?? 'null'
+  const options = { set, ...(signal && { signal }) }
+  const all = items.map(({ input, seed }) => ({ input: JSON.parse(input) as unknown, seed }))
+  const [first] = all
+  const made =
+    all.length === 1
+      ? [await file.make(first!.input, { ...options, seed: first!.seed })]
+      : await file.together(all, options)
+  return made?.map((one) => JSON.stringify(one) ?? 'null')
 }
 
 /** One after the other: programs in one thread take turns, and each would use up the time of the others. */
@@ -87,7 +94,7 @@ export interface WorkersOptions {
 }
 type Reply =
   | { ready: true }
-  | { result: string }
+  | { result: string[] | undefined }
   | { error: { message: string; line?: number; kind: CodeError['kind'] } }
 
 /** Workers whose module calls `serveJobs`. They stay until `close`. */
@@ -102,7 +109,7 @@ export function workers(
 
   /** Sends something and waits for one answer. A worker that gives none is ended, and another one takes its place. */
   const ask = (worker: WorkerLike, job: Job | undefined, limit: number, signal?: Cancel) =>
-    new Promise<string>((resolve, reject) => {
+    new Promise<string[] | undefined>((resolve, reject) => {
       const over = () => {
         clearTimeout(timer)
         busy.delete(end)
@@ -123,7 +130,7 @@ export function workers(
           return reject(new CodeError(data.error.message, data.error.line, data.error.kind))
         }
         if ('result' in data) idle.push(worker)
-        resolve('result' in data ? data.result : '')
+        resolve('result' in data ? data.result : undefined)
       }
       const onError = (event: unknown) => {
         const { message = 'nobody knows why' } = event as { message?: string }

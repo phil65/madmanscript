@@ -19,8 +19,8 @@ export interface GraphFault {
   message: string
 }
 export interface GraphReport {
-  /** Of the nodes that were needed: how often the file ran, how often the result was in the store, and the milliseconds of its runs. */
-  nodes: Record<string, { ran: number; kept: number; ms: number }>
+  /** Of the nodes that were needed: how many results were made and how many were in the store, how often a program was started for it, and the milliseconds of that. */
+  nodes: Record<string, { ran: number; kept: number; starts: number; ms: number }>
   /** From start to end. */
   ms: number
 }
@@ -48,6 +48,8 @@ export interface GraphRunOptions {
   version?: string
   /** Where programs run: `workers(…)`, or this thread. */
   runner?: Runner
+  /** How many items of an `each` one start may make, for small programs; without it one. The results are the same. */
+  batch?: number
   signal?: Cancel
 }
 
@@ -70,6 +72,7 @@ export async function runGraph(
     store,
     version = '',
     runner,
+    batch = 1,
     signal,
   }: GraphRunOptions & { runner: Runner },
 ): Promise<GraphResult> {
@@ -99,7 +102,7 @@ export async function runGraph(
   }
 
   async function make(name: string, node: GraphNode): Promise<Ported | undefined> {
-    const told = { ran: 0, kept: 0, ms: 0 }
+    const told = { ran: 0, kept: 0, starts: 0, ms: 0 }
     report.nodes[name] = told
     const given: Ported = {}
     const entries = await Promise.all(
@@ -123,51 +126,70 @@ export async function runGraph(
       faults.push({ node: name, ...(item !== undefined && { item }), line, message: `${where}${place}: ${message}` })
     }
 
-    const one = async (values: Ported, item?: number): Promise<Ported | undefined> => {
-      const by = item === undefined || node.by === undefined ? undefined : byOf(values[node.each!], node.by)
-      if (by === null) return void fail(`the item has no ${got(node.by)} with a text or a number to go by`, item)
+    interface Work {
+      item: { input: string; seed: string }
+      at?: number
+      by?: string
+      key?: string
+      result?: string
+    }
+    const workFor = async (values: Ported, at?: number): Promise<Work | undefined> => {
+      const by = at === undefined || node.by === undefined ? undefined : byOf(values[node.each!], node.by)
+      if (by === null) return void fail(`the item has no ${got(node.by)} with a text or a number to go by`, at)
       // Without what the file doesn't declare: it can't see that, so another value there is no reason to run again.
       const cut = checked(file.input ?? {}, values, {})
-      const job = {
-        text,
-        input: JSON.stringify(cut.faults.length ? values : cut.value),
-        set,
-        seed: [seed, name, ...(item === undefined ? [] : [by ?? item])].join('/'),
-        ...limits,
-      }
-      const key = store && (await hashOf(JSON.stringify([version, hash, job.input, set, job.seed])))
-      let result = key && (await store.get(key))
+      const input = JSON.stringify(cut.faults.length ? values : cut.value)
+      const item = { input, seed: [seed, name, ...(at === undefined ? [] : [by ?? at])].join('/') }
+      const key = store && (await hashOf(JSON.stringify([version, hash, input, set, item.seed])))
+      const result = key && (await store.get(key))
       if (result !== undefined) told.kept++
-      else {
-        result = await turn(async () => {
-          // One that fails is enough: with a list the others mostly fail as well.
-          if (failed || signal?.aborted) return undefined
-          const start = performance.now()
-          try {
+      return { item, ...(at !== undefined && { at }), ...(by !== undefined && { by }), key, result }
+    }
+    const run = (work: readonly Work[]): Promise<unknown> =>
+      turn(async () => {
+        // One that fails is enough: with a list the others mostly fail as well.
+        if (failed || signal?.aborted) return true
+        const start = performance.now()
+        told.starts++
+        try {
+          const results = await runner.run({ text, set, items: work.map(({ item }) => item), ...limits }, signal)
+          results?.forEach((result, i) => (work[i]!.result = result))
+          return results
+        } catch (error) {
+          if (signal?.aborted || work.length > 1) return undefined
+          const { at, by } = work[0]!
+          fail((error as Error).message, at, by, error instanceof CodeError ? error.line : undefined)
+          return true
+        } finally {
+          told.ms += performance.now() - start
+        }
+      })
+    const all = async (list: readonly Promise<Work | undefined>[]): Promise<(Ported | undefined)[]> => {
+      const work = await Promise.all(list)
+      const open = work.filter((one) => one !== undefined && one.result === undefined) as Work[]
+      const groups = Array.from({ length: Math.ceil(open.length / batch) }, (_, i) =>
+        open.slice(i * batch, (i + 1) * batch),
+      )
+      await Promise.all(
+        groups.map(async (group) => {
+          if (!(await run(group))) await Promise.all(group.map((one) => run([one])))
+          for (const { key, result } of group) {
+            if (result === undefined) continue
             told.ran++
-            return await runner.run(job, signal)
-          } catch (error) {
-            if (!signal?.aborted)
-              fail((error as Error).message, item, by, error instanceof CodeError ? error.line : undefined)
-            return undefined
-          } finally {
-            told.ms += performance.now() - start
+            if (key) await store!.set(key, result)
           }
-        })
-        if (key && result !== undefined) await store.set(key, result)
-      }
-      return result === undefined ? undefined : (JSON.parse(result) as Ported)
+        }),
+      )
+      return work.map((one) => (one?.result === undefined ? undefined : (JSON.parse(one.result) as Ported)))
     }
 
-    if (node.each === undefined) return one(given)
+    if (node.each === undefined) return (await all([workFor(given)]))[0]
     const { each } = node
     const list = given[each]
     if (!Array.isArray(list)) return void fail(`${each} must be a list, for it runs once for each, got ${got(list)}`)
-    const all = await Promise.all(list.map((item: unknown, i) => one({ ...given, [each]: item }, i)))
-    if (all.includes(undefined)) return undefined
-    return Object.fromEntries(
-      Object.keys(file.gives!).map((port) => [port, all.map((result) => result![port] ?? null)]),
-    )
+    const made = await all(list.map((item: unknown, i) => workFor({ ...given, [each]: item }, i)))
+    if (made.includes(undefined)) return undefined
+    return Object.fromEntries(Object.keys(file.gives!).map((port) => [port, made.map((one) => one![port] ?? null)]))
   }
 
   const value: Ported = {}

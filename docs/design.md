@@ -73,7 +73,7 @@ some 30 ms each.
 | --- | --- | --- | --- |
 | One after the other | 1.1 s | 1.5 s | 26 |
 | 4 workers, warm | 0.4 s | 1.8 s | 26 |
-| 4 workers, their first run | 1.8 to 2.5 s | 10 to 12 s | 26 |
+| 4 workers, their first run | 1.8 to 3.2 s | 10 to 14 s | 26 |
 | Again, unchanged | 3 ms | | 0 |
 | Another season for the picture | 50 ms | | 1 |
 | One house with one floor | 80 ms | | 3 |
@@ -82,6 +82,35 @@ some 30 ms each.
 - **Handing a job to a warm worker costs next to nothing** (about half a ms, and some 7 ms for each MB there and back).
   Starting one does: 0.2 s, 0.3 s until its first house, and each has to warm up by itself. So it is not the size of a node that decides but
   the work in all: below a second or two, or for a pool that is used once, stay in one thread.
+
+**Against a script by hand** (`by-hand.ts`: `Promise.all`, the same workers, the same store): the same results, the same number of programs
+run, times that can't be told apart, and 39 lines instead of 40 of JSON. So the graph makes nothing faster. What it has beyond that: it is
+checked before anything runs, all faults at once; it is data that an agent can change and a page can show; a failure names node and item
+and leaves the rest; and what isn't wanted isn't run. For a chain that a host has written once, the script is the better one. Worth having
+without any graph are `input` and `gives`, the store, the workers, and `together`.
+
+**Many in one start** (`together`, `batch`), from a question of formhouse, where one tower starts 812 small programs of 26 files. 800 tiny
+tables, the best of 4, load 13:
+
+| Items a start | Starts | Here | In a worker |
+| --- | --- | --- | --- |
+| 1 | 800 | 2.6 s | 2.9 s |
+| 10 | 80 | 1.0 s | 1.2 s |
+| 100 | 8 | 0.19 s | 0.20 s |
+| 800 | 1 | 0.11 s | 0.12 s |
+
+- **It is only a try.** The file stands in a function, so what it declares is new for each item; the built-in things are frozen (some 10 ms
+  a start, so it pays from about five items on); each item has dice, options and input of its own. If anything fails, all run singly, and
+  that says item and line. So no error had to be told in a new way, and a wrong guess costs the time limit of one run at most.
+- **Files that use anything but the usual built-in things run singly** (`HARMLESS` in `src/generator.ts`): of `URL` and the like nobody has
+  looked up all that can be changed. The same goes for files with
+  `helpers`, and with an `import type` that isn't at the top.
+- What can still differ: the text of an error's `stack`, and how deep a function may call itself.
+- **For the houses it is worth nothing**: 24 starts of 30 ms each become 4, and fewer things run side by side. So it is an option and not
+  the rule.
+- **Why a start is that slow: our own preparations.** An empty program takes 0.05 ms, with a single built-in thing changed 1 to 2 ms, for
+  the interpreter hands its built-in things to the next run only when nobody touched them. We change some in every run (`STEADY`, and the
+  guard for regular expressions). Doing that without touching them would help every program, not only those in lists.
 
 Open: the hash can't see the host's functions (`version` is the host's word for it); a file that never rolls is run again for another
 seed all the same; a graph can't be a node of another one.

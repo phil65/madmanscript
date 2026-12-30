@@ -13,3 +13,4 @@
 - `export const input` and `export const gives`: a file says what it takes and gives back, with objects, lists and `kinds` of the
   host, and `make` and `start` hold it to that. `file.input`, `file.gives` and `file.globals`.
 - `madmanscript/graph`: files joined to a graph that is checked before anything runs, in workers and with a store for results.
+- `file.together`, and `batch` when a graph runs: many small results from one start.

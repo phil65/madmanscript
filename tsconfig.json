@@ -27,6 +27,7 @@
     "examples/terminal.ts",
     "examples/graph/run.ts",
     "examples/graph/cost.ts",
+    "examples/graph/by-hand.ts",
     "examples/graph/worker.ts",
     "examples/graph/kinds.ts",
     "packages/*/src/**/*.ts",

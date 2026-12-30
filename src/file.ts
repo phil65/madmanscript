@@ -78,6 +78,14 @@ export interface OpenFile {
   /** Calls its function: plain data in, plain data out. Throws an `OptionsError` before that when `set` doesn't fit. */
   make(input: unknown, options?: MakeOptions): Promise<unknown>
   /**
+   * `make` for many, each with its seed, in one go: for small programs, where starting takes longer than running. Nothing
+   * comes back when that can't be done or one fails: `make` them one by one then, which says what is wrong.
+   */
+  together(
+    items: readonly { input: unknown; seed?: string | number }[],
+    options?: Pick<MakeOptions, 'set' | 'signal'>,
+  ): Promise<unknown[] | undefined>
+  /**
    * The same for a file that talks: `ask`, `show` and `tools` are there in its function, and what it does with them comes
    * as events. Throws an `OptionsError` when `set` doesn't fit, a `CodeError` when the file has a name of these for itself.
    */
@@ -146,6 +154,17 @@ export async function openFile(text: string, options: FileOptions, limits: RunOp
     lineOf: (name, field) => generator.lineOf(name, field),
     make: async (input, { set = {}, seed = 0, roll = rollOf(seed), ...more } = {}) =>
       resultOf(await generator.make(inputOf(input), roll, { ...more, settings: settingsOf(set) })),
+    together: async (items, { set = {}, signal } = {}) => {
+      const settings = settingsOf(set)
+      try {
+        const each = items.map(({ input, seed = 0 }) => ({ input: inputOf(input), roll: rollOf(seed) }))
+        return (await generator.together(each, { settings, ...(signal && { signal }) }))?.map(resultOf)
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (error instanceof CodeError) return undefined
+        throw error
+      }
+    },
     start: (input, { set = {}, seed = 0, roll = rollOf(seed), timeout, ...more } = {}) => {
       const run = startRun(text, rest, { input: inputOf(input), roll, settings: settingsOf(set), timeout }, more)
       if (!outputs) return run

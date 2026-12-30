@@ -1,13 +1,12 @@
 /** What a worker costs beside the work itself: `bun examples/graph/cost.ts`. The best of several, on whatever machine. */
-import { type Job, type Runner, workers } from '../../src/graph.js'
+import { type Job, openGraph, type Runner, workers } from '../../src/graph.js'
 import { here, opener } from '../../src/jobs.js'
 import { HOST } from './kinds.js'
 
 const job = (text: string, input: unknown): Job => ({
   text,
-  input: JSON.stringify(input),
+  items: [{ input: JSON.stringify(input), seed: '0' }],
   set: {},
-  seed: '0',
   timeout: 5000,
   most: 5_000_000,
 })
@@ -24,7 +23,7 @@ const best = async (times: number, work: () => Promise<unknown>) => {
   return { ms, cpu }
 }
 const show = (what: string, { ms, cpu }: { ms: number; cpu: number }) =>
-  console.log(`${what.padEnd(46)} ${ms.toFixed(2).padStart(8)} ms ${cpu.toFixed(2).padStart(8)} ms cpu`)
+  console.log(`${what.padEnd(54)} ${ms.toFixed(2).padStart(8)} ms ${cpu.toFixed(2).padStart(8)} ms cpu`)
 
 const SAME = 'export default (given) => given'
 const house = await Bun.file(new URL('./house.step.ts', import.meta.url)).text()
@@ -50,9 +49,41 @@ for (const [what, runner] of [
     )
     const one = job(SAME, data)
     show(
-      `${what}: gives back ${(one.input.length / 1000).toFixed(0)} kB`,
+      `${what}: gives back ${(one.items[0]!.input.length / 1000).toFixed(0)} kB`,
       await best(kb > 100 ? 15 : 100, () => runner.run(one)),
     )
   }
 }
+
+// Many tiny programs, each in a start of its own or many in one.
+const TINY = `const round = (n) => Math.round(n * 1000) / 1000
+const leg = (size) => (x, y) => ({ x: round(x), y: round(y), width: size, depth: size })
+export const gives = { parts: { type: 'array', items: { type: 'object', properties: {
+  x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, depth: { type: 'number' } } } } }
+export const input = { size: { type: 'object', properties: { width: { type: 'number' }, depth: { type: 'number' } } } }
+export default function table({ size: { width, depth } }, dice) {
+  const thick = dice.between('leg', 0.04, 0.08)
+  const legs = [[0, 0], [width - thick, 0], [0, depth - thick], [width - thick, depth - thick]].map(([x, y]) => leg(thick)(x, y))
+  return { parts: [{ x: 0, y: 0, width, depth }, ...legs] }
+}`
+const sizes = Array.from({ length: 800 }, (_, i) => ({ width: 1 + (i % 7) / 10, depth: 0.6 + (i % 5) / 10 }))
+const tables = await openGraph(
+  { nodes: { table: { file: 'table', each: 'size', input: { size: sizes } } }, gives: { parts: 'table.parts' } },
+  { files: { table: TINY }, timeout: 5000, most: 2_000_000 },
+)
+const results = new Set<string>()
+for (const [where, options] of [
+  ['here', {}],
+  ['worker', { runner: there }],
+] as const)
+  for (const batch of [1, 10, 100, 800]) {
+    let starts = 0
+    const cost = await best(4, async () => {
+      const { value, report } = await tables.run({}, { ...options, batch })
+      results.add(JSON.stringify(value))
+      starts = report.nodes.table!.starts
+    })
+    show(`${where}: 800 tiny ones, up to ${batch} a start: ${starts} starts`, cost)
+  }
+if (results.size !== 1) throw new Error('not the same results')
 there.close()
