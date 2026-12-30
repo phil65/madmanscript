@@ -51,3 +51,40 @@ Open: whether a click on something that was only shown should reach the program.
 1. formmotion and formhouse could switch over, contexter could import from here. Not decided: the owner wants to look at the
    API first.
 2. `needs` in `meta`, types for the editor, and a command that serves a folder of files as an MCP server.
+
+## Idea for later: a file as a small process in MCP
+
+From talking with the owner (2026-12-30), who has parked this package and is not sure that it is worth a library; full MCP
+integration may be what makes it so. Nothing of this is built or decided.
+
+A run is close to an MCP task already: it takes a while, stops for input, and can go on later.
+
+| In a program | In MCP |
+| --- | --- |
+| a running file | a task, `working` |
+| `ask` | the task is `input_required`; the question is an elicitation with the same schema |
+| `show` with a text | the task's status message, or progress |
+| a saved run | a task that survives a restart of its server |
+| `await event(name, filter)`, not there yet | an event of an MCP server (extension `io.modelcontextprotocol/events`) |
+
+The last one makes a file more than a tool that is called: **a small process that waits for something, looks at it, asks a
+person when unsure, and acts.** No model runs while it waits. As an example: when a CI run fails, fetch the log, let a cheap
+model sort it into flaky or real, and ask only about the real ones.
+
+What is there to build on: `poll_events` of githarbor-rs (pull requests, CI runs), `mcp-webhooks`, contexter's tasks (an MCP
+event starts a script, `on: { mcp: … }`), and the scripts of agentpool-rs (`event` and `ask`, but only for agents). None of
+them is one file that any MCP client could start.
+
+Where it gets hard:
+
+- **Runs of weeks.** Replay gets slower with every answer, and a changed file can't go on with an old run. The way around:
+  one event starts one short run. Then a file rather says in its `meta` what starts it, and `event` inside is for the few
+  that wait for a second thing.
+- **Events missed while nobody listens.** They come with cursors: the cursor would belong into the saved run.
+- **Who answers** when no client is connected: the task stays `input_required`, but somebody has to be told.
+
+How to find out: serve a folder of files as MCP tools, as tasks where they take long, and use two or three real ones for a
+week. If nobody reaches for them, it was a nice idea.
+
+The table is from the types of MCP's draft (`DRAFT-2026-v1`) and our own event servers, not from a running trial. Look at the
+current spec first.
