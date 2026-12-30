@@ -25,6 +25,10 @@
     "test/**/*.ts",
     "scripts/**/*.ts",
     "examples/terminal.ts",
+    "examples/graph/run.ts",
+    "examples/graph/cost.ts",
+    "examples/graph/worker.ts",
+    "examples/graph/kinds.ts",
     "packages/*/src/**/*.ts",
     "packages/*/test/**/*.ts"
   ]

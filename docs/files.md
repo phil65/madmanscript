@@ -7,6 +7,7 @@ to give back. The rest is the same for every kind:
 | --- | --- |
 | `meta` | what the file is: `about` in one line, and what its kind wants to know. Optional |
 | `options` | what can be set, by name, each with a default. Optional, at most 12 |
+| `input`, `gives` | what the function gets and what it gives back, by name. Optional, but needed in a graph |
 | `default` | one function `(input, dice, set)` that gives back plain data |
 
 ## Options
@@ -23,6 +24,30 @@ export const options = {
   garden: { type: 'boolean', default: true },
 } as const
 ```
+
+## What goes in and out
+
+With `input` the function gets an object with these fields, checked and with the defaults filled in; with `gives` it has to give
+back one with those. Fields are written like options, but need no default and may have open ends.
+
+```ts
+export const input = {
+  plot: { type: 'object', properties: { width: { type: 'number', minimum: 6 }, corner: { type: 'boolean', default: false } } },
+  names: { type: 'array', items: { type: 'string' }, optional: true },
+} as const
+export const gives = { house: { kind: 'house' }, rooms: { type: 'integer' } } as const
+
+export default function house({ plot, names }, dice, set) {
+  return { house: …, rooms: 4 }
+}
+```
+
+- `type`: `string` (`minLength`, `maxLength`, `format`, or `enum`), `number` and `integer` (`minimum`, `maximum`), `boolean`, `object`
+  (`properties`), `array` (`items`). `{ kind: 'house' }` is a thing the host knows and checks by itself.
+- Everything is needed unless it has a `default` or `optional: true`. `null` counts as missing.
+- **The function sees only what it declares**: other fields inside of an input are left out. What it gives back that isn't
+  declared is an error.
+- In a graph, declare no more than you use: a file runs again only when something changes that it declares.
 
 ## Chance
 

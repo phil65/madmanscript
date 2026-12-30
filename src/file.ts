@@ -1,11 +1,12 @@
 /**
- * One file that says everything about itself: `export const meta` (what it is), `export const options` (what can be set)
- * and one `export default function (input, dice, set)`. This is the short way to use one; `generatorOf` and `optionsIn`
+ * One file that says everything about itself: `export const meta` (what it is), `export const options` (what can be set),
+ * `export const input` and `export const gives` (what goes in and what comes out) and one `export default function (input, dice, set)`. This is the short way to use one; `generatorOf` and `optionsIn`
  * are the same in single steps, for a host that wants to say its own words about what is wrong.
  */
 import { CodeError, type RunOptions } from './code.js'
 import { chance } from './dice.js'
 import { type GeneratorOptions, generatorOf, type Help } from './generator.js'
+import { checked, type Kinds, type PortFault, type Ports, wrongPorts } from './ports.js'
 import { type Run, type StartOptions, startRun } from './run.js'
 import {
   optionFaults,
@@ -31,9 +32,14 @@ export class OptionsError extends CodeError {
   }
 }
 
+/** Of what is wrong with one input or result. */
+const MOST_FAULTS = 5
+
 export interface FileOptions extends GeneratorOptions {
-  /** Further constants that this kind of file may export, such as `clip`: they are in `constants`. */
+  /** Further constants that this kind of file may export, such as `clip`: they are in `constants`. With `input` or `gives` among them these are the host's to check. */
   exports?: readonly string[]
+  /** What `{ kind: 'house' }` means in `input` and `gives`: says what is wrong with such a value. */
+  kinds?: Kinds
 }
 
 export interface MakeOptions extends RunOptions {
@@ -60,6 +66,11 @@ export interface OpenFile {
   readonly options: Options
   /** The options as a JSON Schema: for a form, for a tool. */
   readonly schema: OptionsSchema
+  /** What its function takes and gives back, if the file says so: then `make` and `start` hold both to it. */
+  readonly input?: Ports
+  readonly gives?: Ports
+  /** The names it uses that it doesn't declare, `Math` as well as functions of the host. */
+  readonly globals: readonly string[]
   /** The `exports` it has. */
   readonly constants: Readonly<Record<string, unknown>>
   /** The line of a constant, or of a field in it. */
@@ -78,14 +89,43 @@ export interface OpenFile {
  * line when that can't be done.
  */
 export async function openFile(text: string, options: FileOptions, limits: RunOptions = {}): Promise<OpenFile> {
-  const { exports = [], ...rest } = options
+  const { exports = [], kinds = {}, ...rest } = options
   const generator = generatorOf(text, rest)
-  const { meta, options: declared, ...constants } = await generator.constants(['meta', 'options', ...exports], limits)
+  const all = await generator.constants(['meta', 'options', 'input', 'gives', ...exports], limits)
+  const { meta, options: declared, ...others } = all
+  // A host that asks for one of these names itself means something of its own by it.
+  const ours = ['input', 'gives'].filter((name) => !exports.includes(name))
+  const constants = Object.fromEntries(Object.entries(others).filter(([name]) => !ours.includes(name)))
   const { options: own, wrong } = optionsIn(declared)
   if (wrong.length)
     throw new OptionsError(
       wrong.map(({ message, name }) => ({ option: name, message, line: generator.lineOf('options', name) })),
     )
+  const portsOf = (name: string) => {
+    const ports = ours.includes(name) ? others[name] : undefined
+    const bad = ports === undefined ? undefined : wrongPorts(ports, kinds)
+    if (bad) throw new CodeError(`${name} ${bad.message}`, generator.lineOf(name, bad.name), 'read')
+    return ports as Ports | undefined
+  }
+  const [inputs, outputs] = [portsOf('input'), portsOf('gives')]
+  const held = (name: string, faults: readonly PortFault[], says: string) => {
+    if (!faults.length) return
+    const messages = faults.slice(0, MOST_FAULTS).map(({ message }) => `${says}: ${message}`)
+    if (faults.length > MOST_FAULTS) messages.push(`and ${faults.length - MOST_FAULTS} more like these`)
+    throw new CodeError(messages.join('\n'), generator.lineOf(name, faults[0]!.port), 'run')
+  }
+  const inputOf = (input: unknown) => {
+    if (!inputs) return input
+    const { value, faults } = checked(inputs, input ?? {}, { kinds })
+    held('input', faults, 'its input')
+    return value
+  }
+  const resultOf = (result: unknown) => {
+    if (!outputs) return result
+    const { value, faults } = checked(outputs, result, { kinds, strict: true })
+    held('gives', faults, 'what it gives back')
+    return value
+  }
   const settingsOf = (set: OptionValues) => {
     const faults = optionFaults(own, set)
     if (faults.length)
@@ -97,11 +137,22 @@ export async function openFile(text: string, options: FileOptions, limits: RunOp
     meta,
     options: own,
     schema: schemaOf(own),
+    ...(inputs && { input: inputs }),
+    ...(outputs && { gives: outputs }),
+    get globals() {
+      return generator.globals()
+    },
     constants,
     lineOf: (name, field) => generator.lineOf(name, field),
     make: async (input, { set = {}, seed = 0, roll = rollOf(seed), ...more } = {}) =>
-      generator.make(input, roll, { ...more, settings: settingsOf(set) }),
-    start: (input, { set = {}, seed = 0, roll = rollOf(seed), timeout, ...more } = {}) =>
-      startRun(text, rest, { input, roll, settings: settingsOf(set), timeout }, more),
+      resultOf(await generator.make(inputOf(input), roll, { ...more, settings: settingsOf(set) })),
+    start: (input, { set = {}, seed = 0, roll = rollOf(seed), timeout, ...more } = {}) => {
+      const run = startRun(text, rest, { input: inputOf(input), roll, settings: settingsOf(set), timeout }, more)
+      if (!outputs) return run
+      const result = run.result.then(resultOf)
+      // As in the run itself: who only listens to events hears of it there.
+      result.catch(() => undefined)
+      return { ...run, result }
+    },
   }
 }

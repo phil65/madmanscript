@@ -10,3 +10,6 @@
 - `packages/mcp-sandbox`: files as MCP tools, with the tools and events of other servers, a folder for programs, and
   `find_tools` when there are many. Not published.
 - `madmanscript/a2ui`: what is asked and shown as A2UI surfaces.
+- `export const input` and `export const gives`: a file says what it takes and gives back, with objects, lists and `kinds` of the
+  host, and `make` and `start` hold it to that. `file.input`, `file.gives` and `file.globals`.
+- `madmanscript/graph`: files joined to a graph that is checked before anything runs, in workers and with a store for results.

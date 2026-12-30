@@ -5,7 +5,7 @@
  */
 import { closest, got, isRecord, joined } from './words.js'
 
-interface About {
+export interface About {
   title?: string
   /** One line for whoever answers. */
   description?: string
@@ -50,18 +50,18 @@ const KNOWN: Record<string, readonly string[]> = {
   boolean: [],
   array: ['items'],
 }
-const ABOUT = ['type', 'title', 'description', 'optional', 'default']
+export const ABOUT = ['type', 'title', 'description', 'optional', 'default']
 const FORMATS: Record<string, { is: RegExp; like: string }> = {
   date: { is: /^\d{4}-\d\d-\d\d$/, like: 'a date like 2026-12-30' },
   email: { is: /^[^\s@]+@[^\s@]+$/, like: 'an email address' },
   uri: { is: /^[a-z][a-z\d+.-]*:\S+$/i, like: 'an address like https://example.com' },
 }
-const quoted = (texts: readonly string[]) => joined(texts.map((one) => JSON.stringify(one)))
+export const quoted = (texts: readonly string[]) => joined(texts.map((one) => JSON.stringify(one)))
 const isTexts = (value: unknown): value is string[] =>
   Array.isArray(value) && value.length > 0 && value.every((one) => typeof one === 'string')
 
 /** What a value of a field must be, if it isn't. */
-function mustBe(field: Field, value: unknown): string | undefined {
+export function mustBe(field: Field, value: unknown): string | undefined {
   if (field.type === 'boolean') return typeof value === 'boolean' ? undefined : 'true or false'
   if (field.type === 'array') {
     const { enum: all } = field.items
@@ -84,31 +84,38 @@ function mustBe(field: Field, value: unknown): string | undefined {
   return `${type === 'integer' ? 'a whole number' : 'a number'}${from}${maximum === Infinity ? '' : ` up to ${maximum}`}`
 }
 
+/** What is wrong with keys that a schema doesn't have. */
+export function oddKey(schema: object, known: readonly string[]): string | undefined {
+  const odd = Object.keys(schema).find((key) => !known.includes(key))
+  if (odd === undefined) return undefined
+  const [like] = closest(odd, known, 1)
+  return `nothing is called ${got(odd)} here; ${like ? `did you mean "${like}"?` : `there is ${joined(known)}`}`
+}
+
+/** The first thing that is wrong with one field. */
+export function wrongField(field: unknown): string | undefined {
+  if (!isRecord(field)) return `must be like ${LIKE}, got ${got(field)}`
+  const own = typeof field.type === 'string' && Object.hasOwn(KNOWN, field.type) ? KNOWN[field.type]! : undefined
+  if (!own) return `type must be ${quoted(Object.keys(KNOWN))}, got ${got(field.type)}`
+  const odd = oddKey(field, [...ABOUT, ...own])
+  if (odd) return odd
+  if (field.enum !== undefined && !isTexts(field.enum)) return 'enum must be a list of texts'
+  if (field.type === 'array' && !(isRecord(field.items) && isTexts(field.items.enum)))
+    return "items must be like { type: 'string', enum: ['a', 'b'] }"
+  if (field.format !== undefined && !Object.hasOwn(FORMATS, String(field.format)))
+    return `format must be ${quoted(Object.keys(FORMATS))}, got ${got(field.format)}`
+  const must = field.default === undefined ? undefined : mustBe(field as unknown as Field, field.default)
+  return must && `default must be ${must}, got ${got(field.default)}`
+}
+
 /** The first thing that is wrong with what a program asks for. */
 export function wrongFields(value: unknown): string | undefined {
   if (!isRecord(value)) return `what is asked for must be like ${LIKE}, got ${got(value)}`
   if (value.type === 'object' && isRecord(value.properties))
     return `write only the fields by their names, no type and properties around them: ${LIKE}`
   for (const [name, field] of Object.entries(value)) {
-    const wrong = (message: string) => `field ${got(name)}: ${message}`
-    if (!isRecord(field)) return wrong(`must be like ${LIKE}, got ${got(field)}`)
-    const own = typeof field.type === 'string' && Object.hasOwn(KNOWN, field.type) ? KNOWN[field.type]! : undefined
-    if (!own) return wrong(`type must be ${quoted(Object.keys(KNOWN))}, got ${got(field.type)}`)
-    const known = [...ABOUT, ...own]
-    const odd = Object.keys(field).find((key) => !known.includes(key))
-    if (odd !== undefined) {
-      const [like] = closest(odd, known, 1)
-      return wrong(
-        `nothing is called ${got(odd)} here; ${like ? `did you mean "${like}"?` : `there is ${joined(known)}`}`,
-      )
-    }
-    if (field.enum !== undefined && !isTexts(field.enum)) return wrong('enum must be a list of texts')
-    if (field.type === 'array' && !(isRecord(field.items) && isTexts(field.items.enum)))
-      return wrong("items must be like { type: 'string', enum: ['a', 'b'] }")
-    if (field.format !== undefined && !Object.hasOwn(FORMATS, String(field.format)))
-      return wrong(`format must be ${quoted(Object.keys(FORMATS))}, got ${got(field.format)}`)
-    const must = field.default === undefined ? undefined : mustBe(field as unknown as Field, field.default)
-    if (must) return wrong(`default must be ${must}, got ${got(field.default)}`)
+    const wrong = wrongField(field)
+    if (wrong) return `field ${got(name)}: ${wrong}`
   }
   return undefined
 }

@@ -1,0 +1,40 @@
+{
+  "input": {
+    "plots": { "type": "integer", "minimum": 2, "maximum": 100 },
+    "changes": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "floors": { "type": "integer", "minimum": 1, "maximum": 3, "optional": true },
+          "empty": { "type": "boolean", "default": false }
+        }
+      }
+    }
+  },
+  "nodes": {
+    "layout": {
+      "file": "layout.step.ts",
+      "input": { "plots": { "from": "input.plots" }, "changes": { "from": "input.changes" } }
+    },
+    "house": {
+      "file": "house.step.ts",
+      "each": "plot",
+      "by": "id",
+      "input": { "plot": { "from": "layout.plots" } }
+    },
+    "village": {
+      "file": "village.step.ts",
+      "set": { "season": "summer" },
+      "input": {
+        "length": { "from": "layout.length" },
+        "bend": { "from": "layout.bend" },
+        "plots": { "from": "layout.plots" },
+        "houses": { "from": "house.house" }
+      }
+    }
+  },
+  "gives": { "picture": "village.svg", "about": "village.about" }
+}

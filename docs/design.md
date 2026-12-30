@@ -46,6 +46,46 @@ The owner's idea (2026-12-30): front ends of any kind that interact with the san
 
 Open: whether a click on something that was only shown should reach the program. Without that, `show` stays simple.
 
+## Files joined to a graph
+
+The owner's idea (2026-12-30): composable sandboxes. **A trial**, built the same day; nothing uses it. What it rests on is that the
+same file, input, options and seed give the same: only so may results be kept and programs run in any order.
+
+- **The graph is data and has no words of its own**: no conditions, no loops but `each`, no expressions. What needs thinking is a program.
+- **`input` and `gives` are part of a file, not of the graph**, and useful without it: `make` checks them.
+- **An input is cut down to what the file declares.** So a file can take a plot with ten fields and declare two, and it runs again
+  only when one of the two changes. What a file gives back has to be exactly what it declares, for others count on it.
+- **Three answers for an edge.** `yes` is a promise (a test tries it with many ports and values), `maybe` is told in the plan
+  and checked while running. A kind fits only the same kind: neither an object into a kind nor the other way around.
+- **Everything between nodes is JSON text**: what a worker sends, what a store keeps, what is hashed. So a result is the same
+  whether it was made here, elsewhere or last week, and nobody can change it for others.
+- **The module of a worker belongs to the host** and calls `serveJobs`. Naming a module for our worker to load would have needed a
+  dynamic import, which bundlers don't like.
+- **In one thread one program at a time.** Three started together each take three times as long, by the clock that limits them.
+- **After one failure the other items of that node aren't started**: a list mostly fails as a whole, and each may take its full time.
+- The entries share chunks (`--splitting`), or `CodeError` and `lazy` of one would be strangers to the other. Bun then leaves out the
+  `.aot.ts` files, which nothing here needs.
+
+What came out (Ryzen with 16 threads, load 11 to 14, so times are rough and counts exact; `examples/graph`): a street with 24 houses of
+some 30 ms each.
+
+| | Time | Processor | Programs run |
+| --- | --- | --- | --- |
+| One after the other | 1.1 s | 1.5 s | 26 |
+| 4 workers, warm | 0.4 s | 1.8 s | 26 |
+| 4 workers, their first run | 1.8 to 2.5 s | 10 to 12 s | 26 |
+| Again, unchanged | 3 ms | | 0 |
+| Another season for the picture | 50 ms | | 1 |
+| One house with one floor | 80 ms | | 3 |
+
+- **The store is what counts**, not the workers: it is right for the smallest graph.
+- **Handing a job to a warm worker costs next to nothing** (about half a ms, and some 7 ms for each MB there and back).
+  Starting one does: 0.2 s, 0.3 s until its first house, and each has to warm up by itself. So it is not the size of a node that decides but
+  the work in all: below a second or two, or for a pool that is used once, stay in one thread.
+
+Open: the hash can't see the host's functions (`version` is the host's word for it); a file that never rolls is run again for another
+seed all the same; a graph can't be a node of another one.
+
 ## Next
 
 1. formmotion and formhouse could switch over, contexter could import from here. Not decided: the owner wants to look at the

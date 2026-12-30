@@ -1,0 +1,190 @@
+/** Runs a graph that was checked: only what is wanted, side by side, and nothing that is in the store. */
+import { CodeError } from './code.js'
+import type { OpenFile } from './file.js'
+import { type Cancel, gate, type Runner } from './jobs.js'
+import { valuesOf } from './options.js'
+import { type GraphNode, type GraphPlan, isFrom, partsOf } from './plan.js'
+import { checked, type Kinds, type Ports } from './ports.js'
+import { hashOf, type Store } from './store.js'
+import { got, isRecord } from './words.js'
+
+export interface GraphFault {
+  node?: string
+  /** The input of the node. */
+  input?: string
+  /** Its place in the list, from 0. */
+  item?: number
+  /** Of the file. */
+  line?: number | undefined
+  message: string
+}
+export interface GraphReport {
+  /** Of the nodes that were needed: how often the file ran, how often the result was in the store, and the milliseconds of its runs. */
+  nodes: Record<string, { ran: number; kept: number; ms: number }>
+  /** From start to end. */
+  ms: number
+}
+export interface GraphResult {
+  value: Record<string, unknown>
+  report: GraphReport
+}
+/** All that is wrong with a graph, or what failed in a run: then `result` has what could be made. */
+export class GraphError extends Error {
+  constructor(
+    readonly faults: readonly GraphFault[],
+    readonly result?: GraphResult,
+  ) {
+    super(faults.map(({ message }) => message).join('\n'))
+  }
+}
+
+export interface GraphRunOptions {
+  seed?: string | number
+  /** Which of `gives`; without it all. */
+  want?: readonly string[]
+  /** Where results are kept. Without one nothing is. */
+  store?: Store
+  /** Part of what results are kept by: another one when `functions` or `kinds` of the host changed. */
+  version?: string
+  /** Where programs run: `workers(…)`, or this thread. */
+  runner?: Runner
+  signal?: Cancel
+}
+
+interface Checked {
+  plan: GraphPlan
+  inputs: Ports
+  files: Readonly<Record<string, string>>
+  opened: ReadonlyMap<string, OpenFile>
+  limits: { timeout: number; most: number }
+  kinds: Kinds | undefined
+}
+type Ported = Record<string, unknown>
+
+export async function runGraph(
+  { plan, inputs, files, opened, limits, kinds }: Checked,
+  input: unknown,
+  {
+    seed = 0,
+    want = Object.keys(plan.gives),
+    store,
+    version = '',
+    runner,
+    signal,
+  }: GraphRunOptions & { runner: Runner },
+): Promise<GraphResult> {
+  const begin = performance.now()
+  const { value: own, faults: wrong } = checked(inputs, input ?? {}, { ...(kinds && { kinds }) })
+  const odd = want.filter((name) => !Object.hasOwn(plan.gives, name))
+  const first = [
+    ...wrong.map(({ message }) => ({ message: `the input of the graph: ${message}` })),
+    ...odd.map((name) => ({ message: `the graph doesn't give ${got(name)}` })),
+  ]
+  if (first.length) throw new GraphError(first)
+  signal?.throwIfAborted()
+
+  const faults: GraphFault[] = []
+  const report: GraphReport = { nodes: {}, ms: 0 }
+  const turn = gate(runner.atOnce)
+  /** Of a node nothing when it failed, or one that it needs. */
+  const made = new Map<string, Promise<Ported | undefined>>()
+  const need = (name: string) => {
+    if (!made.has(name)) made.set(name, make(name, plan.nodes[name]!))
+    return made.get(name)!
+  }
+  const at = async (from: string): Promise<{ value: unknown } | undefined> => {
+    const [name, port] = partsOf(from)
+    const all = name === 'input' ? own : await need(name)
+    return all && { value: all[port] }
+  }
+
+  async function make(name: string, node: GraphNode): Promise<Ported | undefined> {
+    const told = { ran: 0, kept: 0, ms: 0 }
+    report.nodes[name] = told
+    const given: Ported = {}
+    const entries = await Promise.all(
+      Object.entries(node.input ?? {}).map(async ([port, value]) => {
+        const found = isFrom(value) ? await at(value.from) : { value }
+        if (found) given[port] = found.value
+        return found
+      }),
+    )
+    if (entries.includes(undefined)) return undefined
+
+    const file = opened.get(node.file)!
+    const text = files[node.file]!
+    const set = valuesOf(file.options, node.set)
+    const hash = store && (await hashOf(text))
+    let failed = false
+    const fail = (message: string, item?: number, by?: string, line?: number) => {
+      failed = true
+      const where = `${name}${item === undefined ? '' : `[${item}]`}${by === undefined ? '' : ` (${by})`}`
+      const place = line === undefined ? '' : `, ${node.file} line ${line}`
+      faults.push({ node: name, ...(item !== undefined && { item }), line, message: `${where}${place}: ${message}` })
+    }
+
+    const one = async (values: Ported, item?: number): Promise<Ported | undefined> => {
+      const by = item === undefined || node.by === undefined ? undefined : byOf(values[node.each!], node.by)
+      if (by === null) return void fail(`the item has no ${got(node.by)} with a text or a number to go by`, item)
+      // Without what the file doesn't declare: it can't see that, so another value there is no reason to run again.
+      const cut = checked(file.input ?? {}, values, {})
+      const job = {
+        text,
+        input: JSON.stringify(cut.faults.length ? values : cut.value),
+        set,
+        seed: [seed, name, ...(item === undefined ? [] : [by ?? item])].join('/'),
+        ...limits,
+      }
+      const key = store && (await hashOf(JSON.stringify([version, hash, job.input, set, job.seed])))
+      let result = key && (await store.get(key))
+      if (result !== undefined) told.kept++
+      else {
+        result = await turn(async () => {
+          // One that fails is enough: with a list the others mostly fail as well.
+          if (failed || signal?.aborted) return undefined
+          const start = performance.now()
+          try {
+            told.ran++
+            return await runner.run(job, signal)
+          } catch (error) {
+            if (!signal?.aborted)
+              fail((error as Error).message, item, by, error instanceof CodeError ? error.line : undefined)
+            return undefined
+          } finally {
+            told.ms += performance.now() - start
+          }
+        })
+        if (key && result !== undefined) await store.set(key, result)
+      }
+      return result === undefined ? undefined : (JSON.parse(result) as Ported)
+    }
+
+    if (node.each === undefined) return one(given)
+    const { each } = node
+    const list = given[each]
+    if (!Array.isArray(list)) return void fail(`${each} must be a list, for it runs once for each, got ${got(list)}`)
+    const all = await Promise.all(list.map((item: unknown, i) => one({ ...given, [each]: item }, i)))
+    if (all.includes(undefined)) return undefined
+    return Object.fromEntries(
+      Object.keys(file.gives!).map((port) => [port, all.map((result) => result![port] ?? null)]),
+    )
+  }
+
+  const value: Ported = {}
+  await Promise.all(
+    want.map(async (name) => {
+      const found = await at(plan.gives[name]!)
+      if (found) value[name] = found.value
+    }),
+  )
+  signal?.throwIfAborted()
+  report.ms = performance.now() - begin
+  if (faults.length) throw new GraphError(faults, { value, report })
+  return { value, report }
+}
+
+/** What an item is called, or null when it can't be told. */
+function byOf(item: unknown, field: string): string | null {
+  const by = isRecord(item) ? item[field] : undefined
+  return typeof by === 'string' || typeof by === 'number' ? String(by) : null
+}

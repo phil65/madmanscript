@@ -44,4 +44,5 @@ export {
   type Fields,
   wrongFields,
 } from './fields.js'
+export { type Kinds, type Port, type Ports } from './ports.js'
 export * from './declared.js'

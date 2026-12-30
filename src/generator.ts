@@ -3,13 +3,15 @@
  * it makes is only up to the input, the settings and the seed, in every engine: no clock, no chance but the dice, and each call begins
  * anew. It knows nothing of what the data are.
  */
-import { CodeError, codeOf, fail, type Functions, lineOf, reader, type RunOptions } from './code.js'
+import { CodeError, codeOf, fail, type Functions, globalsOf, lineOf, reader, type RunOptions } from './code.js'
 
 export interface Generator {
   /** What it exports by these names, those it has, from one run. */
   constants(names: readonly string[], options?: RunOptions): Promise<Record<string, unknown>>
   /** The line of such a constant, or of a field in it. */
   lineOf(name: string, field?: string): number | undefined
+  /** The names it uses and doesn't declare. */
+  globals(): readonly string[]
   /**
    * What its function gives back for an input: plain data in, plain data out. `roll` is a number from 0 to 1 for a name;
    * `settings`, if there are any, are the third thing the function gets, `more` the fourth. `help` is called for the `helpers` of the file.
@@ -225,6 +227,7 @@ export function extended(
       return value as Record<string, unknown>
     },
     lineOf: (name, field) => lineOf(text, name, field),
+    globals: () => globalsOf(text),
     make: async (input, roll, { settings, more, help, functions: own, at, ...limits } = {}) => {
       at?.((stack) => code.lineIn(String(stack)))
       const rolls = (name: unknown) => {

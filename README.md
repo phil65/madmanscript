@@ -55,7 +55,7 @@ bun examples/terminal.ts examples/trip.ask.ts --step
 ```
 
 **Contents:** [The file](#the-file) · [Opening](#opening-a-file) · [Making data](#making-data-make) ·
-[Talking](#talking-start) · [A2UI](#a2ui) · [MCP](#mcp) · [Errors](#errors) · [Smaller pieces](#smaller-pieces) ·
+[Graphs](#graphs) · [Talking](#talking-start) · [A2UI](#a2ui) · [MCP](#mcp) · [Errors](#errors) · [Smaller pieces](#smaller-pieces) ·
 [Limits](#limits) · [Not there yet](#not-there-yet)
 
 ## The file
@@ -64,6 +64,7 @@ bun examples/terminal.ts examples/trip.ask.ts --step
 | --- | --- |
 | `meta` | what the file is, as plain data. Optional; the host decides what has to be in it |
 | `options` | what can be set, by name, each with a default. Optional |
+| `input`, `gives` | what the function gets and gives back, by name. Optional |
 | `default` | one function `(input, dice, set)` that gives back plain data |
 
 By convention the ending says what kind of file it is (`chair.prop.ts`, `trip.ask.ts`): what the function gets and has to
@@ -93,13 +94,16 @@ const file = await openFile(text, options)
 | `timeout` | milliseconds of computing for one run |
 | `most` | bytes of what comes back, and of each thing that is shown, asked or handed to a tool |
 | `functions?` | what the file may call: functions, objects of them, and `lazy(() => …)` for a field worked out when read |
-| `exports?` | names of further constants this kind of file may have; they are in `file.constants` |
+| `exports?` | names of further constants this kind of file may have; they are in `file.constants`. With `input` or `gives` among them, these are left to you |
+| `kinds?` | what `{ kind: 'house' }` in `input` and `gives` means: `{ house: (value) => faults }`, a list of texts, empty when all is well |
 | `helpers?`, `refuse?` | functions for one `make` only that know their line; names to refuse, with the reason |
 
 | On the file | |
 | --- | --- |
 | `file.meta`, `file.constants` | as written in the file; unchecked |
 | `file.options`, `file.schema` | what can be set, and the same as a JSON Schema: for a form, or as a tool's input |
+| `file.input`, `file.gives` | what it takes and gives, if it says so |
+| `file.globals` | the names it uses and doesn't declare |
 | `file.lineOf(name, field?)` | the line of a constant, for messages of your own |
 | `file.make(input, …)` | runs it and gives back the result |
 | `file.start(input, …)` | runs it and lets it talk |
@@ -114,6 +118,81 @@ await file.make({ width: 800 }, { set: { count: 5 }, seed: 'monday' })
 
 **The same input, options and seed give the same data**, in a browser as on a server. Takes `set`, `seed` (or `roll`, your
 own number for each name), `timeout`, `signal`, and `more` and `help` for hosts with helpers.
+
+When the file declares `input` or `gives`, both are checked, and `input` gets its defaults. What doesn't fit is a `CodeError` such as
+`its input: plot.width must be a number from 6, got 4`, with the line of the declaration. The same goes for `start`.
+
+## Graphs
+
+`madmanscript/graph` joins files that declare `input` and `gives`. The graph is plain data; it is checked as a whole before
+anything runs. As the same input always gives the same, programs run side by side and results are kept.
+
+```ts
+import { memoryStore, openGraph, workers } from 'madmanscript/graph'
+
+const graph = await openGraph(
+  {
+    input: { plots: { type: 'integer', minimum: 2 } },
+    nodes: {
+      layout: { file: 'layout.ts', input: { plots: { from: 'input.plots' } } },
+      house: { file: 'house.ts', each: 'plot', by: 'id', input: { plot: { from: 'layout.plots' } } },
+      village: { file: 'village.ts', set: { season: 'winter' }, input: { houses: { from: 'house.house' } } },
+    },
+    gives: { picture: 'village.svg' },
+  },
+  { files: { 'layout.ts': text, … }, timeout: 2000, most: 1_000_000 },
+)
+const { value, report } = await graph.run({ plots: 24 }, { seed: 'monday' }) // value.picture
+```
+
+| In a node | |
+| --- | --- |
+| `file`, `set?` | which of `files`, and its options |
+| `input?` | for each input a value, or `{ from: 'node.port' }`; `input.name` is what the graph is given |
+| `each?` | an input that is given a list: the file runs once for each item, and its ports become lists in the same order |
+| `by?` | a field of the item that its seed goes by, instead of its place: then taking one out changes no other |
+
+`openGraph` also takes `functions`, `kinds` and `refuse`, as `openFile` does. Files that `ask`, `show` or use `tools` can't be in
+a graph. It throws a `GraphError` whose `faults` has everything that is wrong: `village.houses: layout.plots doesn't fit: each: it is
+"object", but "house" is taken`.
+
+| On the graph | |
+| --- | --- |
+| `graph.input`, `graph.gives` | what it takes and gives, as of a file |
+| `graph.order` | the nodes, each after those it needs |
+| `graph.maybe` | what the schemas leave open, such as 0 to 100 into 0 to 50: that is checked while running |
+| `graph.run(input, …)` | `{ value, report }`; `report.nodes.house` is `{ ran: 1, kept: 23, ms: 40 }` |
+
+| Option of `run` | |
+| --- | --- |
+| `seed?` | each node, and each item of `each`, gets one of its own from it |
+| `want?` | which of `gives`: only what those need is run |
+| `store?` | keeps results by a hash of file, input, options and seed: `memoryStore(letters)`, or anything with `get` and `set` |
+| `version?` | goes into that hash: another one when your `functions` or `kinds` changed |
+| `runner?` | where programs run; without one here, one after the other |
+| `signal?` | cancels |
+
+When a program fails, the error says node, item and line (`house[2] (north-2), house.ts line 12: …`), and the rest is finished as far
+as it doesn't need that: `error.result`.
+
+**Workers.** The module of the worker is yours, so it can have the same functions and kinds:
+
+```ts
+// house.worker.ts
+serveJobs({ functions, kinds })
+
+// where the graph runs
+const runner = workers(() => new Worker(new URL('./house.worker.ts', import.meta.url), { type: 'module' }), { size: 4 })
+await graph.run(input, { runner, store })
+runner.close() // they stay until then
+```
+
+A worker that hangs beyond all time limits (and `grace`, 2000 ms) is ended, and another one takes its place. Any `{ atOnce, run(job,
+signal) }` is a runner; a job is plain data.
+
+`fits(from, to)` compares two ports: `{ fits: 'yes' }`, or `'maybe'` or `'no'` with `why`.
+
+Try it: `bun examples/graph/run.ts street.svg`.
 
 ## Talking: `start`
 
