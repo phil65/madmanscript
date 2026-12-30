@@ -491,3 +491,21 @@ describe('while a question waits', () => {
     expect(kept.take(old)).toBeUndefined()
   })
 })
+
+test('with --yes nothing asks, also not for replacing a file', async () => {
+  const at = await mkdtemp(join(tmpdir(), 'mcp-sandbox-'))
+  open.push({ close: () => rm(at, { recursive: true, force: true }) })
+  await writeFile(join(at, 'a.txt'), 'old')
+  const code = `export default async () => await tools.files.write({ path: 'a.txt', text: 'new', replace: true })`
+  const replaced = async (...flags: string[]) => {
+    // One that can't be asked.
+    const client = new Client({ name: 'test', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' } })
+    const args = [join(import.meta.dir, '../src/cli.ts'), '--programs', '--files', at, ...flags]
+    await client.connect(new StdioClientTransport({ command: 'bun', args, stderr: 'ignore' }))
+    open.push(client)
+    await client.callTool({ name: 'run_program', arguments: { code } }).catch(() => undefined)
+    return Bun.file(join(at, 'a.txt')).text()
+  }
+  expect(await replaced()).toBe('old')
+  expect(await replaced('--yes')).toBe('new')
+}, 20_000)

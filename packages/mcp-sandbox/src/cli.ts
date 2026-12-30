@@ -69,7 +69,9 @@ const clients = Object.fromEntries(
 const sandbox = await openSandbox({
   files,
   clients,
-  ...(values.files && { own: [await folderTools(values.files, { write: values.write ? 'free' : 'ask' })] }),
+  ...(values.files && {
+    own: [await folderTools(values.files, { write: values.write || values.yes ? 'free' : 'ask' })],
+  }),
   programs: values.programs,
   ...(values.yes && { confirm: () => false }),
 })
