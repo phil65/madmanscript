@@ -28,6 +28,8 @@ bun run test:pack   # the packed file in an empty folder
   run, here or in workers. `src/store.ts`: results that are kept.
 - `packages/mcp-sandbox/`: a package of its own that uses the core as anybody would (`dist/`: run `bun run build` first). All of
   MCP is there, nothing in the core. Its README has its whole API.
+- `packages/decide/`: browser-safe, zero-dependency semantic combinators over decision models (`filter`, `findBest`, `rank`,
+  `route`, `tournament`, `improve`, plus low-level primitives). Its README has its whole API.
 - `examples/`: a file that asks, and a front end in a terminal (`bun run example`). `examples/graph/`: a street as a graph
   (`bun examples/graph/run.ts`), the same without one (`by-hand.ts`), and what starts and workers cost (`cost.ts`).
 

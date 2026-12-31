@@ -303,6 +303,10 @@ servers. There is no MCP in the core, but the shapes are the same:
 - **A question as an MCP elicitation:** `{ message: event.message, requestedSchema: event.schema }`.
 - **A file as an MCP tool:** its name, `meta.about` as the description, `file.schema` as the input schema.
 
+**[packages/decide](packages/decide/README.md)** adds browser-safe, zero-dependency semantic combinators over decision models
+(`filter`, `findBest`, `rank`, `route`, `tournament`, `improve`), compatible with `acp-web`'s `client.decide` and OpenRouter's
+`POST /decisions`.
+
 ## Errors
 
 Messages are written for whoever wrote the file, mostly an agent: what is wrong, and what to write instead.

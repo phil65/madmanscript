@@ -1,0 +1,15 @@
+{
+  "name": "decide",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Semantic combinators over decision models: filter, rank, route, compare and improve with explicit criteria",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "engines": {
+    "bun": ">=1.5"
+  }
+}
