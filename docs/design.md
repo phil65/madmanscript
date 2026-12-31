@@ -123,6 +123,7 @@ seed all the same; a graph can't be a node of another one.
 1. formmotion and formhouse could switch over, contexter could import from here. Not decided: the owner wants to look at the
    API first.
 2. Use `packages/mcp-sandbox` with two or three real files for a week. Then types for the editor, and saved tasks.
+3. Host-bound capabilities for secrets (`needs` / connections without exposing keys to programs): [docs/secrets.md](secrets.md).
 
 ## A file as a small process in MCP
 
