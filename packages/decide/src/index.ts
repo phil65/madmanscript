@@ -9,6 +9,7 @@ export {
   classify,
   estimate,
   extract,
+  limitDecide,
   locate,
   mapLimit,
   meanOf,

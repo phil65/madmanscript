@@ -184,32 +184,40 @@ function isDecisionAsset(value: unknown): value is DecisionAsset {
   )
 }
 
-function isRepresentation(value: unknown): value is Representation {
-  if (!isRecord(value)) return false
-  const keys = Object.keys(value)
-  if (keys.length === 0 || keys.length > 2) return false
-  if (!('state' in value) || value.state === undefined) return false
-  for (const key of keys) {
-    if (key !== 'state' && key !== 'assets') return false
+function validateAssetsRecord(assets: unknown): Record<string, DecisionAsset> {
+  if (!isRecord(assets)) {
+    throw new TypeError('Representation.assets must be an object mapping asset names to DecisionAsset values')
   }
-  const s = value.state
-  if (typeof s !== 'string' && (typeof s !== 'object' || s === null)) return false
-  if (value.assets !== undefined) {
-    if (!isRecord(value.assets)) return false
-    for (const asset of Object.values(value.assets)) {
-      if (!isDecisionAsset(asset)) return false
+  for (const [key, asset] of Object.entries(assets)) {
+    if (!isDecisionAsset(asset)) {
+      throw new TypeError(
+        `Representation.assets["${key}"] is invalid: expected { format: "png"|"jpg"|"jpeg"|"webp"|"pdf", data_base64: string }`,
+      )
     }
   }
-  return true
+  return assets as Record<string, DecisionAsset>
 }
 
 /** Resolves any domain value `T` (via optional `represent`) into `{ state, assets? }`. */
 export async function toRepresentation<T>(item: T, index: number, represent?: Represent<T>): Promise<Representation> {
   const raw: unknown = represent ? await represent(item, index) : item
-  if (isRepresentation(raw)) {
-    return raw.assets && Object.keys(raw.assets).length > 0
-      ? { state: raw.state, assets: raw.assets }
-      : { state: raw.state }
+  if (isRecord(raw) && 'state' in raw && raw.state !== undefined) {
+    const s = raw.state
+    const validState = typeof s === 'string' || (typeof s === 'object' && s !== null)
+    if ('assets' in raw) {
+      if (raw.assets !== undefined) {
+        const assets = validateAssetsRecord(raw.assets)
+        if (!validState) {
+          throw new TypeError('Representation.state must be a string, array, or plain object')
+        }
+        return Object.keys(assets).length > 0 ? { state: s as DecisionText, assets } : { state: s as DecisionText }
+      }
+      if (validState) {
+        return { state: s as DecisionText }
+      }
+    } else if (represent && validState && Object.keys(raw).length === 1) {
+      return { state: s as DecisionText }
+    }
   }
   if (typeof raw === 'string' || Array.isArray(raw) || isRecord(raw)) {
     return { state: raw as DecisionText }
@@ -218,40 +226,118 @@ export async function toRepresentation<T>(item: T, index: number, represent?: Re
 }
 
 /**
+ * Wraps a `Decide` transport with a shared concurrency semaphore so at most `limit` calls
+ * are ever in flight at once, even across nested `mapLimit` / `askSampled` calls.
+ */
+export function limitDecide(decide: Decide, limit: number): Decide {
+  const max = positiveInt(limit, DEFAULT_PARALLEL, 'parallel')
+  let active = 0
+  interface Waiter {
+    resolve: () => void
+    reject: (err: unknown) => void
+    signal?: AbortSignal
+    onAbort?: () => void
+  }
+  const queue: Waiter[] = []
+
+  const release = (): void => {
+    active--
+    while (queue.length > 0 && active < max) {
+      const next = queue.shift()!
+      if (next.onAbort && next.signal) next.signal.removeEventListener('abort', next.onAbort)
+      if (next.signal?.aborted) {
+        next.reject(abortError(next.signal))
+        continue
+      }
+      active++
+      next.resolve()
+      return
+    }
+  }
+
+  const acquire = (signal?: AbortSignal): Promise<void> => {
+    throwIfAborted(signal)
+    if (active < max) {
+      active++
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter: Waiter = { resolve, reject, signal }
+      if (signal) {
+        waiter.onAbort = () => {
+          const idx = queue.indexOf(waiter)
+          if (idx !== -1) queue.splice(idx, 1)
+          reject(abortError(signal))
+        }
+        signal.addEventListener('abort', waiter.onAbort, { once: true })
+      }
+      queue.push(waiter)
+    })
+  }
+
+  return async (request, options) => {
+    await acquire(options?.signal)
+    try {
+      throwIfAborted(options?.signal)
+      return await decide(request, options)
+    } finally {
+      release()
+    }
+  }
+}
+
+/**
  * Maps `fn` over `items` with bounded concurrency (`limit`) and `AbortSignal` support.
- * Preserves input order, stops launching new work on abort or error, and cleans up abort listeners.
+ * Preserves input order, cancels sibling workers immediately on first error or external abort,
+ * and cleans up all abort listeners.
  */
 export async function mapLimit<T, R>(
   items: readonly T[],
   limit: number,
-  fn: (item: T, index: number) => Promise<R>,
+  fn: (item: T, index: number, signal: AbortSignal) => Promise<R>,
   signal?: AbortSignal,
 ): Promise<R[]> {
   const max = positiveInt(limit, DEFAULT_PARALLEL, 'parallel')
   throwIfAborted(signal)
   if (items.length === 0) return []
 
+  const inner = new AbortController()
   const results = new Array<R>(items.length)
   let nextIndex = 0
-  let failed = false
-  let firstError: unknown
+  let settled = false
+  let rejectEarly!: (err: unknown) => void
+
+  const earlyFailure = new Promise<never>((_, reject) => {
+    rejectEarly = reject
+  })
+  // Prevent unhandled rejection if earlyFailure rejects synchronously before Promise.race attaches.
+  earlyFailure.catch(() => {})
+
+  const triggerFailure = (err: unknown): void => {
+    if (settled) return
+    settled = true
+    if (!inner.signal.aborted) inner.abort(err)
+    rejectEarly(err)
+  }
+
+  let onExternalAbort: (() => void) | undefined
+  if (signal) {
+    onExternalAbort = () => triggerFailure(abortError(signal))
+    signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
 
   const workerCount = Math.min(max, items.length)
-
   const runWorkers = async (): Promise<void> => {
     const worker = async (): Promise<void> => {
-      while (!failed && !signal?.aborted) {
+      while (!settled && !inner.signal.aborted) {
         const idx = nextIndex++
         if (idx >= items.length) return
         try {
-          const res = await fn(items[idx]!, idx)
-          if (failed || signal?.aborted) return
+          const res = await fn(items[idx]!, idx, inner.signal)
+          if (settled || inner.signal.aborted) return
           results[idx] = res
         } catch (err) {
-          if (!failed) {
-            failed = true
-            firstError = err
-          }
+          triggerFailure(err)
           return
         }
       }
@@ -259,28 +345,13 @@ export async function mapLimit<T, R>(
     await Promise.all(Array.from({ length: workerCount }, () => worker()))
   }
 
-  if (!signal) {
-    await runWorkers()
-    if (failed) throw firstError
-    return results
-  }
-
-  let onAbort: (() => void) | undefined
-  const abortPromise = new Promise<never>((_, reject) => {
-    onAbort = () => {
-      failed = true
-      reject(abortError(signal))
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
-
   try {
-    await Promise.race([runWorkers(), abortPromise])
+    await Promise.race([runWorkers(), earlyFailure])
     throwIfAborted(signal)
-    if (failed) throw firstError
     return results
   } finally {
-    if (onAbort) signal.removeEventListener('abort', onAbort)
+    settled = true
+    if (onExternalAbort && signal) signal.removeEventListener('abort', onExternalAbort)
   }
 }
 
@@ -339,14 +410,14 @@ function validateAnswer(question: DecisionQuestion, raw: unknown): ValidatedAnsw
       if (raw.type !== 'choice' || typeof raw.choice !== 'string') return { ok: false, kind: 'malformed' }
       const keys = Object.keys(question.criteria)
       if (!keys.includes(raw.choice)) return { ok: false, kind: 'malformed' }
+      if (raw.confidence !== undefined && !isProb(raw.confidence)) return { ok: false, kind: 'malformed' }
       if (raw.probabilities !== undefined) {
         const dist = validateDistribution(raw.probabilities, keys, true, false)
         if (!dist) return { ok: false, kind: 'malformed' }
         return { ok: true, answer: { ...(raw as unknown as ChoiceAnswer), probabilities: dist } }
       }
-      const oneHot: Record<string, number> = {}
-      for (const k of keys) oneHot[k] = k === raw.choice ? 1 : 0
-      return { ok: true, answer: { ...(raw as unknown as ChoiceAnswer), probabilities: oneHot } }
+      // Keep probabilities undefined when omitted by the backend rather than fabricating 100% certainty.
+      return { ok: true, answer: raw as unknown as ChoiceAnswer }
     }
     case 'multi_choice': {
       if (raw.type !== 'multi_choice' || !Array.isArray(raw.choices)) return { ok: false, kind: 'malformed' }
@@ -360,10 +431,7 @@ function validateAnswer(question: DecisionQuestion, raw: unknown): ValidatedAnsw
         if (!dist) return { ok: false, kind: 'malformed' }
         return { ok: true, answer: { ...(raw as unknown as MultiChoiceAnswer), probabilities: dist } }
       }
-      const picked = new Set(raw.choices as string[])
-      const point: Record<string, number> = {}
-      for (const k of keys) point[k] = picked.has(k) ? 1 : 0
-      return { ok: true, answer: { ...(raw as unknown as MultiChoiceAnswer), probabilities: point } }
+      return { ok: true, answer: raw as unknown as MultiChoiceAnswer }
     }
     case 'score': {
       const maxLevel = question.criteria.length - 1
@@ -533,10 +601,10 @@ export async function askSampled<Q extends DecisionQuestions>(
   const initialResponses = await mapLimit(
     initialTokens,
     parallel,
-    async () => {
-      throwIfAborted(signal)
+    async (_token, _idx, innerSignal) => {
+      throwIfAborted(innerSignal)
       calls++
-      return decide(request, signal ? { signal } : undefined)
+      return decide(request, { signal: innerSignal })
     },
     signal,
   )
@@ -569,12 +637,12 @@ export async function askSampled<Q extends DecisionQuestions>(
     const retryResponses = await mapLimit(
       retryCalls,
       parallel,
-      async (entry) => {
-        throwIfAborted(signal)
+      async (entry, _idx, innerSignal) => {
+        throwIfAborted(innerSignal)
         calls++
         return {
           subsetKeys: entry.subsetKeys,
-          response: await decide(entry.subRequest, signal ? { signal } : undefined),
+          response: await decide(entry.subRequest, { signal: innerSignal }),
         }
       },
       signal,
@@ -626,6 +694,8 @@ export interface YesNoResult {
   yes: boolean
   /** True when zero valid samples were obtained. */
   missing: boolean
+  /** True when any backend response indicated the state was truncated. */
+  truncated: boolean
   /** Sample variance across valid samples (`0` when <= 1 valid sample). */
   variance: number
   values: number[]
@@ -657,6 +727,7 @@ export async function yesNo(item: Item, statement: DecisionText, opts: YesNoOpti
       probability: null,
       yes: false,
       missing: true,
+      truncated: sampled.truncated,
       variance: 0,
       values: [],
       samples: bucket.stats,
@@ -668,6 +739,7 @@ export async function yesNo(item: Item, statement: DecisionText, opts: YesNoOpti
     probability,
     yes: probability >= min,
     missing: false,
+    truncated: sampled.truncated,
     variance: sampleVariance(values),
     values,
     samples: bucket.stats,
@@ -681,9 +753,12 @@ export interface ClassifyOptions extends DecideOptions {
 
 export interface ClassifyResult<K extends string = string> {
   choice: K | null
+  /** Winning option probability (or mean `confidence` when per-option probabilities were omitted), or `null`. */
   probability: number | null
+  /** Averaged per-option distribution, or `null` when missing or omitted by the backend. */
   probabilities: Record<K, number> | null
   missing: boolean
+  truncated: boolean
   /** Sample variance of the winning choice's probability across valid samples. */
   variance: number
   samples: SampleStats
@@ -715,7 +790,29 @@ export async function classify<K extends string>(
       probability: null,
       probabilities: null,
       missing: true,
+      truncated: sampled.truncated,
       variance: 0,
+      samples: bucket.stats,
+      calls: sampled.calls,
+    }
+  }
+
+  const allHaveProbs = answers.every((a) => a.probabilities !== undefined)
+  if (!allHaveProbs) {
+    // Do not fabricate 100% certainty when a backend omits `probabilities`.
+    const choice = modalValue(answers.map((a) => a.choice))
+    const confs = answers
+      .filter((a) => a.choice === choice)
+      .map((a) => a.confidence)
+      .filter((c): c is number => typeof c === 'number' && Number.isFinite(c))
+    const allHaveConf = confs.length === answers.filter((a) => a.choice === choice).length && confs.length > 0
+    return {
+      choice,
+      probability: allHaveConf ? meanOf(confs) : null,
+      probabilities: null,
+      missing: false,
+      truncated: sampled.truncated,
+      variance: allHaveConf ? sampleVariance(confs) : 0,
       samples: bucket.stats,
       calls: sampled.calls,
     }
@@ -724,9 +821,9 @@ export async function classify<K extends string>(
   const perKey: Record<string, number[]> = {}
   for (const k of keys) perKey[k] = []
   for (const ans of answers) {
-    const probs = ans.probabilities
+    const probs = ans.probabilities!
     for (const k of keys) {
-      perKey[k]!.push(probs?.[k] ?? 0)
+      perKey[k]!.push(probs[k] ?? 0)
     }
   }
 
@@ -747,6 +844,7 @@ export async function classify<K extends string>(
     probability: bestProb,
     probabilities: meanProbs,
     missing: false,
+    truncated: sampled.truncated,
     variance: sampleVariance(perKey[bestKey]!),
     samples: bucket.stats,
     calls: sampled.calls,
@@ -763,6 +861,7 @@ export interface MultiClassifyResult<K extends string = string> {
   choices: K[]
   probabilities: Record<K, number> | null
   missing: boolean
+  truncated: boolean
   variance: Record<K, number> | null
   samples: SampleStats
   calls: number
@@ -793,6 +892,30 @@ export async function multiClassify<K extends string>(
       choices: [],
       probabilities: null,
       missing: true,
+      truncated: sampled.truncated,
+      variance: null,
+      samples: bucket.stats,
+      calls: sampled.calls,
+    }
+  }
+
+  const allHaveProbs = answers.every((a) => a.probabilities !== undefined)
+  if (!allHaveProbs) {
+    const counts = new Map<K, number>()
+    for (const k of keys) counts.set(k, 0)
+    for (const ans of answers) {
+      for (const c of new Set(ans.choices)) {
+        counts.set(c, (counts.get(c) ?? 0) + 1)
+      }
+    }
+    const choices = keys
+      .filter((k) => (counts.get(k) ?? 0) / answers.length >= min)
+      .sort((a, b) => (counts.get(b) ?? 0) - (counts.get(a) ?? 0) || keys.indexOf(a) - keys.indexOf(b))
+    return {
+      choices,
+      probabilities: null,
+      missing: false,
+      truncated: sampled.truncated,
       variance: null,
       samples: bucket.stats,
       calls: sampled.calls,
@@ -802,9 +925,9 @@ export async function multiClassify<K extends string>(
   const perKey: Record<string, number[]> = {}
   for (const k of keys) perKey[k] = []
   for (const ans of answers) {
-    const probs = ans.probabilities
+    const probs = ans.probabilities!
     for (const k of keys) {
-      perKey[k]!.push(probs?.[k] ?? 0)
+      perKey[k]!.push(probs[k] ?? 0)
     }
   }
 
@@ -822,6 +945,7 @@ export async function multiClassify<K extends string>(
     choices,
     probabilities: meanProbs,
     missing: false,
+    truncated: sampled.truncated,
     variance: variances,
     samples: bucket.stats,
     calls: sampled.calls,
@@ -844,6 +968,7 @@ export interface RateResult {
   /** Mean probability per level (when provided by all valid samples). */
   probabilities: number[] | null
   missing: boolean
+  truncated: boolean
   variance: number
   samples: SampleStats
   calls: number
@@ -871,6 +996,7 @@ export async function rate(item: Item, levels: readonly DecisionText[], opts: Ra
       level: null,
       probabilities: null,
       missing: true,
+      truncated: sampled.truncated,
       variance: 0,
       samples: bucket.stats,
       calls: sampled.calls,
@@ -894,6 +1020,7 @@ export async function rate(item: Item, levels: readonly DecisionText[], opts: Ra
     level: levels[levelIndex]!,
     probabilities,
     missing: false,
+    truncated: sampled.truncated,
     variance: sampleVariance(scores),
     samples: bucket.stats,
     calls: sampled.calls,
@@ -914,6 +1041,7 @@ export interface BoundingBox {
 export interface LocateResult {
   box: BoundingBox | null
   missing: boolean
+  truncated: boolean
   /** Mean variance across the four coordinates (`top`, `bottom`, `left`, `right`). */
   variance: number
   samples: SampleStats
@@ -934,6 +1062,7 @@ export async function locate(item: Item, target: DecisionText, opts: DecideOptio
     return {
       box: null,
       missing: true,
+      truncated: sampled.truncated,
       variance: 0,
       samples: bucket.stats,
       calls: sampled.calls,
@@ -964,6 +1093,7 @@ export async function locate(item: Item, target: DecisionText, opts: DecideOptio
       area: width * height,
     },
     missing: false,
+    truncated: sampled.truncated,
     variance: meanOf([sampleVariance(tops), sampleVariance(bottoms), sampleVariance(lefts), sampleVariance(rights)]),
     samples: bucket.stats,
     calls: sampled.calls,
@@ -994,6 +1124,7 @@ export interface ExtractResult<V> {
   value: V | null
   /** True when the model refused or returned malformed output (distinct from a valid `value: null`). */
   missing: boolean
+  truncated: boolean
   pNull: number | null
   variance: number
   samples: SampleStats
@@ -1107,6 +1238,7 @@ export async function extract<K extends ExtractKind>(
     return {
       value: null,
       missing: true,
+      truncated: sampled.truncated,
       pNull: null,
       variance: 0,
       samples: bucket.stats,
@@ -1121,11 +1253,21 @@ export async function extract<K extends ExtractKind>(
     const nums = answers.map((a) => a.value).filter((v): v is number => typeof v === 'number')
     const nulls = answers.length - nums.length
     if (nums.length === 0 || nulls > nums.length) {
-      return { value: null, missing: false, pNull, variance: 0, samples: bucket.stats, calls: sampled.calls }
+      return {
+        value: null,
+        missing: false,
+        truncated: sampled.truncated,
+        pNull,
+        variance: 0,
+        samples: bucket.stats,
+        calls: sampled.calls,
+      }
     }
+    // Use modal value (never mean) so extracted numbers always come from the text and respect integer constraints.
     return {
-      value: meanOf(nums) as ExtractValueFor<K>,
+      value: modalValue(nums) as ExtractValueFor<K>,
       missing: false,
+      truncated: sampled.truncated,
       pNull,
       variance: sampleVariance(nums),
       samples: bucket.stats,
@@ -1136,11 +1278,20 @@ export async function extract<K extends ExtractKind>(
   const nonNull = answers.map((a) => a.value).filter((v): v is ExtractValueFor<K> => v !== null)
   const nulls = answers.length - nonNull.length
   if (nonNull.length === 0 || nulls > nonNull.length) {
-    return { value: null, missing: false, pNull, variance: 0, samples: bucket.stats, calls: sampled.calls }
+    return {
+      value: null,
+      missing: false,
+      truncated: sampled.truncated,
+      pNull,
+      variance: 0,
+      samples: bucket.stats,
+      calls: sampled.calls,
+    }
   }
   return {
     value: modalValue(nonNull),
     missing: false,
+    truncated: sampled.truncated,
     pNull,
     variance: 0,
     samples: bucket.stats,
@@ -1172,6 +1323,7 @@ export interface EstimateResult {
   pBelow: number | null
   pAbove: number | null
   missing: boolean
+  truncated: boolean
   variance: number
   samples: SampleStats
   calls: number
@@ -1185,6 +1337,7 @@ export interface ForecastResult {
   p90: (number | string)[] | null
   steps: DecisionDistribution[] | null
   missing: boolean
+  truncated: boolean
   variance: number
   samples: SampleStats
   calls: number
@@ -1247,6 +1400,7 @@ export async function estimate(
         p90: null,
         steps: null,
         missing: true,
+        truncated: sampled.truncated,
         variance: 0,
         samples: bucket.stats,
         calls: sampled.calls,
@@ -1263,6 +1417,7 @@ export async function estimate(
       p90: aggregateSeries(answers.map((a) => a.p90)),
       steps: answers[0]?.steps ?? null,
       missing: false,
+      truncated: sampled.truncated,
       variance: sampleVariance(numericFirsts),
       samples: bucket.stats,
       calls: sampled.calls,
@@ -1294,6 +1449,7 @@ export async function estimate(
       pBelow: null,
       pAbove: null,
       missing: true,
+      truncated: sampled.truncated,
       variance: 0,
       samples: bucket.stats,
       calls: sampled.calls,
@@ -1315,6 +1471,7 @@ export async function estimate(
     pBelow: pBelows.length > 0 ? meanOf(pBelows) : null,
     pAbove: pAboves.length > 0 ? meanOf(pAboves) : null,
     missing: false,
+    truncated: sampled.truncated,
     variance: sampleVariance(numValues),
     samples: bucket.stats,
     calls: sampled.calls,

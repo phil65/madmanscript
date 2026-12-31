@@ -808,3 +808,232 @@ describe('combinators: filter, findBest, rank, route, tournament, improve', () =
     }
   })
 })
+
+describe('cross-review regression tests', () => {
+  test('1. parallel caps total concurrent decide calls even with nested samples > 1', async () => {
+    let active = 0
+    let peak = 0
+    const decide: Decide = async () => {
+      active++
+      if (active > peak) peak = active
+      await new Promise((r) => setTimeout(r, 15))
+      active--
+      return { answers: { c0: { type: 'noul', noul: 0.9 } } }
+    }
+
+    const res = await filter(['a', 'b', 'c', 'd', 'e', 'f'], 'Pass', { decide, parallel: 4, samples: 3 })
+    expect(res.kept.length).toBe(6)
+    expect(res.calls).toBe(18)
+    expect(peak).toBeLessThanOrEqual(4)
+  })
+
+  test('2. improve catches newly introduced defects and accepts resolved sparse defects', async () => {
+    const dummyDecide: Decide = async () => ({ answers: {} })
+    const seq: Record<string, number>[] = [
+      { overlap: 0.8, clipped: 0.3 }, // initial
+      { overlap: 0.1, clipped: 0.3, glare: 0.9 }, // new defect introduced -> regression!
+      { overlap: 0.1 }, // clipped resolved and omitted -> accepted!
+    ]
+    let stepIdx = 0
+    const res = await improve('v0', {
+      decide: dummyDecide,
+      diagnose: () => seq[stepIdx++]!,
+      mutate: (cur, { step }) => `${cur}->v${step}`,
+      maxSteps: 3,
+    })
+    expect(res.trace.map((t) => t.reason)).toEqual(['regression', 'accepted'])
+    expect(res.stoppedReason).toBe('converged')
+    expect(res.value).toBe('v0->v2')
+  })
+
+  test('3. extract uses modal value (not mean) for sampled numbers', async () => {
+    const readings = [42, 42, 420]
+    let i = 0
+    const decide: Decide = async () => ({
+      answers: { q: { type: 'extract_number', value: readings[i++]! } },
+    })
+    const res = await extract(
+      'Invoice: 42 EUR (subtotal 420)',
+      { kind: 'number', instructions: 'Amount due' },
+      {
+        decide,
+        samples: 3,
+      },
+    )
+    expect(res.missing).toBe(false)
+    expect(res.value).toBe(42)
+    expect(res.variance).toBeGreaterThan(0)
+  })
+
+  test('4. choice without probabilities honors confidence and never fabricates 1.0 certainty', async () => {
+    const lowConfDecide: Decide = async () => ({
+      answers: { q: { type: 'choice', choice: 'refund', confidence: 0.4 } },
+    })
+    const cases = {
+      refund: { description: 'Refund', handle: () => 'HANDLED' },
+      bug: { description: 'Bug', handle: () => 'BUG' },
+    }
+    const r1 = await route('msg', cases, {
+      decide: lowConfDecide,
+      minConfidence: 0.7,
+      other: () => 'FALLBACK',
+    })
+    expect(r1.fallback).toBe(true)
+    expect(r1.choice).toBeNull()
+    expect(r1.probability).toBeCloseTo(0.4, 6)
+    expect(r1.probabilities).toBeNull()
+    expect(r1.result).toBe('FALLBACK')
+
+    const noProbNoConfDecide: Decide = async () => ({
+      answers: { q: { type: 'choice', choice: 'refund' } },
+    })
+    const r2 = await route('msg', cases, {
+      decide: noProbNoConfDecide,
+      minConfidence: 0.7,
+      other: () => 'FALLBACK_UNKNOWN_CONF',
+    })
+    expect(r2.fallback).toBe(true)
+    expect(r2.probability).toBeNull()
+    expect(r2.result).toBe('FALLBACK_UNKNOWN_CONF')
+  })
+
+  test('5. truncated is surfaced on results and invalidates truncated tournament pairs by default', async () => {
+    const truncDecide: Decide = async (req) => {
+      const firstKey = Object.keys(req.questions)[0]!
+      const q = req.questions[firstKey]!
+      return {
+        truncated: true,
+        answers: {
+          [firstKey]:
+            q.type === 'choice'
+              ? { type: 'choice', choice: 'A', probabilities: { A: 0.9, B: 0.1 } }
+              : { type: 'noul', noul: 0.8 },
+        },
+      }
+    }
+
+    const yn = await yesNo('very long doc', 'Valid?', { decide: truncDecide })
+    expect(yn.truncated).toBe(true)
+
+    const tourney = await tournament(['longA', 'longB'], 'Which is better?', { decide: truncDecide })
+    expect(tourney.truncated).toBe(true)
+    expect(tourney.missingPairs).toBe(1)
+    expect(tourney.winner).toBeNull()
+    expect(tourney.pairs[0]?.missing).toBe(true)
+    expect(tourney.pairs[0]?.truncated).toBe(true)
+  })
+
+  test('6. mapLimit fails fast on first error and cancels hanging sibling workers', async () => {
+    let siblingAborted = false
+    const start = Date.now()
+    const promise = mapLimit([0, 1], 2, async (item, _idx, signal) => {
+      if (item === 0) throw new Error('401 Unauthorized')
+      return new Promise<number>((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timed out waiting for abort')), 5000)
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer)
+            siblingAborted = true
+            reject(new Error('sibling cancelled'))
+          },
+          { once: true },
+        )
+      })
+    })
+    await expect(promise).rejects.toThrow('401 Unauthorized')
+    expect(siblingAborted).toBe(true)
+    expect(Date.now() - start).toBeLessThan(1000)
+  })
+
+  test('7. selectDiverse sanitizes NaN distances to 0 and scales small metrics cleanly', async () => {
+    const items = [
+      { id: 'best', style: 0.0, score: 0.95 },
+      { id: 'nan-bad', style: Number.NaN, score: 0.1 },
+      { id: 'near-clone', style: 0.005, score: 0.92 },
+      { id: 'distinct-small', style: 0.08, score: 0.88 },
+    ]
+    const decide: Decide = async (req) => {
+      const item = items.find((x) => x.id === String(req.state))!
+      return { answers: { c0: { type: 'noul', noul: item.score } } }
+    }
+    const res = await findBest(items, {
+      decide,
+      criteria: ['Good'],
+      top: 2,
+      diverse: (a, b) => Math.abs(a.style - b.style),
+      represent: (x) => x.id,
+    })
+    // 'nan-bad' must NOT beat 'distinct-small' or 'near-clone', and 'distinct-small' beats 'near-clone' despite small scale!
+    expect(res.ranked.map((r) => r.item.id)).toEqual(['best', 'distinct-small'])
+  })
+
+  test('8. decider preserves bound defaults when call options pass explicit undefined', async () => {
+    const controller = new AbortController()
+    let seenModel: string | undefined
+    let seenSignal: AbortSignal | undefined
+    const decide: Decide = async (req, opts) => {
+      seenModel = req.model
+      seenSignal = opts?.signal
+      return { answers: { q: { type: 'noul', noul: 0.9 } } }
+    }
+    const d = decider(decide, { model: 'liquid/d1.2', signal: controller.signal })
+    await d.yesNo('hi', 'Greeting', { model: undefined, signal: undefined })
+    expect(seenModel).toBe('liquid/d1.2')
+    expect(seenSignal).toBeDefined()
+    controller.abort(new Error('bound abort'))
+    await expect(d.yesNo('hi', 'Greeting', { signal: undefined })).rejects.toThrow('bound abort')
+  })
+
+  test('9. toRepresentation preserves plain { state: "open" } domain objects and handles extra keys with assets', async () => {
+    let seenState: unknown
+    let seenAssets: unknown
+    const decide: Decide = async (req) => {
+      seenState = req.state
+      seenAssets = req.assets
+      return { answers: { q: { type: 'noul', noul: 0.8 }, c0: { type: 'noul', noul: 0.8 } } }
+    }
+
+    // Domain object { state: 'open' } passed directly keeps its field name.
+    await yesNo({ state: 'open' }, 'Is open?', { decide })
+    expect(seenState).toEqual({ state: 'open' })
+    expect(seenAssets).toBeUndefined()
+
+    // represent returning an object with { state, assets, extra } extracts assets instead of dumping base64 into state.
+    await filter([{ id: 1 }], 'Has image?', {
+      decide,
+      represent: () =>
+        ({ state: 'caption', assets: { img: assetOf('AQID', 'png') }, id: 1 }) as unknown as {
+          state: string
+          assets: Record<string, ReturnType<typeof assetOf>>
+        },
+    })
+    expect(seenState).toBe('caption')
+    expect(seenAssets).toEqual({ img: { type: 'image', format: 'png', data_base64: 'AQID' } })
+  })
+
+  test('10. improve requires minValidSamples (default ceil(samples/2)) and records validSamples in trace', async () => {
+    let callNum = 0
+    const decide: Decide = async (req) => {
+      callNum++
+      const v = String(req.state)
+      if (v === 'initial') return { answers: { d0: { type: 'noul', noul: 0.8 } } }
+      // For candidate: 2 of 3 samples refuse, only 1 lucky low sample succeeds (< minValidSamples = 2)!
+      const sampleInStep = (callNum - 4) % 3
+      if (sampleInStep < 2) return { answers: { d0: { type: 'refusal' } } }
+      return { answers: { d0: { type: 'noul', noul: 0.1 } } }
+    }
+
+    const res = await improve('initial', {
+      decide,
+      samples: 3,
+      diagnose: { overlap: 'Labels overlap.' },
+      mutate: () => 'cand',
+      maxSteps: 1,
+    })
+    expect(res.acceptedSteps).toBe(0)
+    expect(res.value).toBe('initial')
+    expect(res.trace[0]?.reason).toBe('missing')
+    expect(res.trace[0]?.validSamples).toEqual({ overlap: 1 })
+  })
+})

@@ -10,6 +10,7 @@ import {
   classify,
   estimate,
   extract,
+  limitDecide,
   locate,
   mapLimit,
   meanOf,
@@ -97,6 +98,7 @@ export interface FilterItemResult<T> {
   passed: boolean
   /** True if any criterion had zero valid samples (refused/malformed; never coerced to `0.0`). */
   missing: boolean
+  truncated: boolean
   reason?: 'below_min' | 'missing'
   /** Minimum probability across all criteria (or `null` if any criterion is missing). */
   probability: number | null
@@ -109,6 +111,7 @@ export interface FilterResult<T> {
   kept: T[]
   dropped: FilterItemResult<T>[]
   results: FilterItemResult<T>[]
+  truncated: boolean
   calls: number
 }
 
@@ -137,12 +140,13 @@ export async function filter<T>(
   const specs = normalizeFilterCriteria(criteria)
   const defaultMin = opts.min ?? 0.5
   const parallel = opts.parallel ?? DEFAULT_PARALLEL
+  const sharedDecide = limitDecide(opts.decide, parallel)
 
   const results = await mapLimit(
     items,
     parallel,
-    async (item, index): Promise<FilterItemResult<T>> => {
-      throwIfAborted(opts.signal)
+    async (item, index, innerSignal): Promise<FilterItemResult<T>> => {
+      throwIfAborted(innerSignal)
       const rep = await toRepresentation(item, index, opts.represent)
       const questions: Record<string, NoulQuestion> = {}
       for (let i = 0; i < specs.length; i++) {
@@ -161,7 +165,10 @@ export async function filter<T>(
         }
       }
 
-      const sampled = await askSampled(opts.decide, requestWithOptions(rep, questions, opts), opts)
+      const sampled = await askSampled(sharedDecide, requestWithOptions(rep, questions, opts), {
+        ...opts,
+        signal: innerSignal,
+      })
       const criterionResults: FilterCriterionScore[] = []
       let anyMissing = false
       let allPassed = true
@@ -208,6 +215,7 @@ export async function filter<T>(
           index,
           passed: false,
           missing: true,
+          truncated: sampled.truncated,
           reason: 'missing',
           probability: null,
           criteria: criterionResults,
@@ -221,6 +229,7 @@ export async function filter<T>(
         index,
         passed: allPassed,
         missing: false,
+        truncated: sampled.truncated,
         ...(allPassed ? {} : { reason: 'below_min' as const }),
         probability: minProb,
         criteria: criterionResults,
@@ -234,13 +243,15 @@ export async function filter<T>(
   const kept: T[] = []
   const dropped: FilterItemResult<T>[] = []
   let calls = 0
+  let truncated = false
   for (const r of results) {
     calls += r.calls
+    if (r.truncated) truncated = true
     if (r.passed) kept.push(r.item)
     else dropped.push(r)
   }
 
-  return { kept, dropped, results, calls }
+  return { kept, dropped, results, truncated, calls }
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +318,7 @@ export interface RankedItem<T> {
   score: number
   /** Variance of the weighted score across samples. */
   variance: number
+  truncated: boolean
   criteria: CriterionEvaluation[]
   calls: number
 }
@@ -317,6 +329,7 @@ export interface DroppedRankItem<T> {
   reason: 'must_predicate' | 'screen_failed' | 'criterion_must' | 'missing'
   failedPredicate?: number
   score?: number | null
+  truncated?: boolean
   criteria?: CriterionEvaluation[]
   calls: number
 }
@@ -325,6 +338,7 @@ export interface RankResult<T> {
   best: RankedItem<T> | null
   ranked: RankedItem<T>[]
   dropped: DroppedRankItem<T>[]
+  truncated: boolean
   calls: number
 }
 
@@ -352,13 +366,14 @@ async function evaluateCriteriaBatch<T>(
   opts: DecideOptions,
 ): Promise<({ ok: true; ranked: RankedItem<T> } | { ok: false; dropped: DroppedRankItem<T> })[]> {
   const parallel = opts.parallel ?? DEFAULT_PARALLEL
+  const sharedDecide = limitDecide(opts.decide, parallel)
   const totalWeight = specs.reduce((acc, s) => acc + (s.weight ?? 1), 0)
 
   return mapLimit(
     entries,
     parallel,
-    async ({ item, index }) => {
-      throwIfAborted(opts.signal)
+    async ({ item, index }, _idx, innerSignal) => {
+      throwIfAborted(innerSignal)
       const rep = await toRepresentation(item, index, represent)
       const questions: Record<string, NoulQuestion> = {}
       for (let i = 0; i < specs.length; i++) {
@@ -377,7 +392,10 @@ async function evaluateCriteriaBatch<T>(
         }
       }
 
-      const sampled = await askSampled(opts.decide, requestWithOptions(rep, questions, opts), opts)
+      const sampled = await askSampled(sharedDecide, requestWithOptions(rep, questions, opts), {
+        ...opts,
+        signal: innerSignal,
+      })
       const evaluations: CriterionEvaluation[] = []
       let anyMissing = false
       let failedMust = false
@@ -432,6 +450,7 @@ async function evaluateCriteriaBatch<T>(
             index,
             reason: 'missing' as const,
             score: null,
+            truncated: sampled.truncated,
             criteria: evaluations,
             calls: sampled.calls,
           },
@@ -447,6 +466,7 @@ async function evaluateCriteriaBatch<T>(
             index,
             reason: 'criterion_must' as const,
             score,
+            truncated: sampled.truncated,
             criteria: evaluations,
             calls: sampled.calls,
           },
@@ -460,6 +480,7 @@ async function evaluateCriteriaBatch<T>(
           index,
           score,
           variance: weightedVarSum,
+          truncated: sampled.truncated,
           criteria: evaluations,
           calls: sampled.calls,
         },
@@ -478,19 +499,20 @@ function selectDiverse<T>(
   if (sorted.length <= 1 || limit <= 1) return sorted.slice(0, limit)
   const w = Math.min(1, Math.max(0, diversityWeight))
 
-  // Compute pairwise distance scale once so both [0, 1] and arbitrary non-negative metrics work cleanly.
+  // Compute pairwise distance scale across the pool; non-finite or negative distances sanitize to 0.
   let maxDist = 0
   const n = sorted.length
   const distMatrix: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0))
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
-      const d = Math.max(0, diverse(sorted[i]!.item, sorted[j]!.item))
+      const raw = diverse(sorted[i]!.item, sorted[j]!.item)
+      const d = Number.isFinite(raw) && raw > 0 ? raw : 0
       distMatrix[i]![j] = d
       distMatrix[j]![i] = d
       if (d > maxDist) maxDist = d
     }
   }
-  const scale = Math.max(1, maxDist)
+  const scale = maxDist > 0 ? maxDist : 1
 
   const selectedIndices: number[] = [0]
   const remaining = new Set<number>()
@@ -569,9 +591,10 @@ async function rankInternal<T>(
   }
 
   if (afterMust.length === 0) {
-    return { best: null, ranked: [], dropped, calls: 0 }
+    return { best: null, ranked: [], dropped, truncated: false, calls: 0 }
   }
 
+  let truncated = false
   // Stage 2 (optional): Cheap pre-screening before expensive `represent` / full criteria.
   let candidates = afterMust
   if (opts.screen) {
@@ -586,18 +609,21 @@ async function rankInternal<T>(
     for (const outcome of screened) {
       if (!outcome.ok) {
         calls += outcome.dropped.calls
+        if (outcome.dropped.truncated) truncated = true
         dropped.push({
           ...outcome.dropped,
           reason: outcome.dropped.reason === 'missing' ? 'missing' : 'screen_failed',
         })
       } else {
         calls += outcome.ranked.calls
+        if (outcome.ranked.truncated) truncated = true
         if (outcome.ranked.score < screenMin) {
           dropped.push({
             item: outcome.ranked.item,
             index: outcome.ranked.index,
             reason: 'screen_failed',
             score: outcome.ranked.score,
+            truncated: outcome.ranked.truncated,
             criteria: outcome.ranked.criteria,
             calls: outcome.ranked.calls,
           })
@@ -615,6 +641,7 @@ async function rankInternal<T>(
           index: c.index,
           reason: 'screen_failed',
           score: c.score,
+          truncated: c.truncated,
           criteria: c.criteria,
           calls: c.calls,
         })
@@ -626,7 +653,7 @@ async function rankInternal<T>(
   }
 
   if (candidates.length === 0) {
-    return { best: null, ranked: [], dropped, calls }
+    return { best: null, ranked: [], dropped, truncated, calls }
   }
 
   // Stage 3: Full criteria evaluation in one batched request per surviving candidate.
@@ -635,9 +662,11 @@ async function rankInternal<T>(
   for (const outcome of evaluated) {
     if (!outcome.ok) {
       calls += outcome.dropped.calls
+      if (outcome.dropped.truncated) truncated = true
       dropped.push(outcome.dropped)
     } else {
       calls += outcome.ranked.calls
+      if (outcome.ranked.truncated) truncated = true
       survivors.push(outcome.ranked)
     }
   }
@@ -653,6 +682,7 @@ async function rankInternal<T>(
     best: ranked[0] ?? null,
     ranked,
     dropped,
+    truncated,
     calls,
   }
 }
@@ -679,14 +709,14 @@ export function rank<T>(items: readonly T[], opts: RankOptions<T>): Promise<Rank
 
 export interface RouteMatchInfo<K extends string> {
   choice: K
-  probability: number
-  probabilities: Record<K, number>
+  probability: number | null
+  probabilities: Record<K, number> | null
 }
 
 export interface RouteFallbackInfo<K extends string> {
   topChoice: K
-  probability: number
-  probabilities: Record<K, number>
+  probability: number | null
+  probabilities: Record<K, number> | null
 }
 
 export interface RouteCase<T, K extends string = string, R = unknown> {
@@ -710,10 +740,11 @@ export interface RouteResult<K extends string = string, R = unknown> {
   /** Highest-probability label even when below `minConfidence`, or `null` when missing. */
   topChoice: K | null
   matched: boolean
-  /** True when the model answered, but top probability was below `minConfidence`. */
+  /** True when the model answered, but top probability was below `minConfidence` (or unverified when `minConfidence > 0`). */
   fallback: boolean
   /** True when all samples were refused or malformed. */
   missing: boolean
+  truncated: boolean
   probability: number | null
   probabilities: Record<K, number> | null
   variance: number
@@ -756,18 +787,14 @@ export async function route<T, K extends string, R = unknown>(
     instructions: opts.instructions ?? 'Choose the route that best matches.',
   })
 
-  if (
-    classified.missing ||
-    classified.choice === null ||
-    classified.probability === null ||
-    !classified.probabilities
-  ) {
+  if (classified.missing || classified.choice === null) {
     return {
       choice: null,
       topChoice: null,
       matched: false,
       fallback: false,
       missing: true,
+      truncated: classified.truncated,
       probability: null,
       probabilities: null,
       variance: 0,
@@ -777,7 +804,8 @@ export async function route<T, K extends string, R = unknown>(
     }
   }
 
-  if (classified.probability < minConfidence) {
+  // If minConfidence > 0 and the backend omitted probabilities/confidence, fall back instead of assuming 1.0 certainty.
+  if (minConfidence > 0 && (classified.probability === null || classified.probability < minConfidence)) {
     const result = opts.other
       ? await opts.other(item, {
           topChoice: classified.choice,
@@ -791,6 +819,7 @@ export async function route<T, K extends string, R = unknown>(
       matched: false,
       fallback: true,
       missing: false,
+      truncated: classified.truncated,
       probability: classified.probability,
       probabilities: classified.probabilities,
       variance: classified.variance,
@@ -815,6 +844,7 @@ export async function route<T, K extends string, R = unknown>(
     matched: true,
     fallback: false,
     missing: false,
+    truncated: classified.truncated,
     probability: classified.probability,
     probabilities: classified.probabilities,
     variance: classified.variance,
@@ -831,6 +861,11 @@ export async function route<T, K extends string, R = unknown>(
 export interface TournamentOptions<T> extends DecideOptions {
   /** Ask both `(A, B)` and `(B, A)` and average probabilities to cancel first-option bias. Default `true`. */
   swap?: boolean
+  /**
+   * Whether to keep a pairwise comparison whose input was truncated by the model.
+   * Default `false`: truncating `{ A, B }` cuts off Option B and invalidates the comparison.
+   */
+  allowTruncated?: boolean
   represent?: Represent<T>
 }
 
@@ -844,6 +879,7 @@ export interface TournamentPairResult {
   /** `|P(i | (i, j)) - P(i | (j, i))|` when `swap: true`, measuring raw position bias. */
   orderBias: number | null
   missing: boolean
+  truncated: boolean
   calls: number
 }
 
@@ -867,6 +903,7 @@ export interface TournamentResult<T> {
   /** `ranked[0].winRate - ranked[1].winRate` (`1` for a single item, `0` when empty or missing). */
   margin: number
   missingPairs: number
+  truncated: boolean
   calls: number
 }
 
@@ -911,12 +948,14 @@ export async function tournament<T>(
   opts: TournamentOptions<T>,
 ): Promise<TournamentResult<T>> {
   const swap = opts.swap ?? true
+  const allowTruncated = opts.allowTruncated ?? false
   const parallel = opts.parallel ?? DEFAULT_PARALLEL
+  const sharedDecide = limitDecide(opts.decide, parallel)
   const n = items.length
 
   throwIfAborted(opts.signal)
   if (n === 0) {
-    return { winner: null, ranked: [], matrix: [], pairs: [], margin: 0, missingPairs: 0, calls: 0 }
+    return { winner: null, ranked: [], matrix: [], pairs: [], margin: 0, missingPairs: 0, truncated: false, calls: 0 }
   }
   if (n === 1) {
     const only: TournamentEntry<T> = {
@@ -927,7 +966,16 @@ export async function tournament<T>(
       comparisons: 0,
       missingComparisons: 0,
     }
-    return { winner: only, ranked: [only], matrix: [[0.5]], pairs: [], margin: 1, missingPairs: 0, calls: 0 }
+    return {
+      winner: only,
+      ranked: [only],
+      matrix: [[0.5]],
+      pairs: [],
+      margin: 1,
+      missingPairs: 0,
+      truncated: false,
+      calls: 0,
+    }
   }
 
   // Represent each item once so expensive rendering is never repeated per opponent.
@@ -965,31 +1013,63 @@ export async function tournament<T>(
     forward: boolean
     pA: number | null
     pB: number | null
+    truncated: boolean
     calls: number
+  }
+
+  const probPairOf = (ans: ChoiceAnswer<'A' | 'B'>): { pA: number; pB: number } => {
+    if (ans.probabilities !== undefined) {
+      return { pA: ans.probabilities.A ?? 0, pB: ans.probabilities.B ?? 0 }
+    }
+    if (typeof ans.confidence === 'number' && Number.isFinite(ans.confidence)) {
+      const pA = ans.choice === 'A' ? ans.confidence : 1 - ans.confidence
+      return { pA, pB: 1 - pA }
+    }
+    return ans.choice === 'A' ? { pA: 1, pB: 0 } : { pA: 0, pB: 1 }
   }
 
   const outcomes = await mapLimit(
     tasks,
     parallel,
-    async (task): Promise<DirectionOutcome> => {
-      throwIfAborted(opts.signal)
+    async (task, _idx, innerSignal): Promise<DirectionOutcome> => {
+      throwIfAborted(innerSignal)
       const pairRep = buildPairRepresentation(reps[task.first]!, reps[task.second]!)
-      const sampled = await askSampled(opts.decide, requestWithOptions(pairRep, { q: question }, opts), opts)
+      const sampled = await askSampled(sharedDecide, requestWithOptions(pairRep, { q: question }, opts), {
+        ...opts,
+        signal: innerSignal,
+      })
       const answers = sampled.questions.q.valid as ChoiceAnswer<'A' | 'B'>[]
-      if (answers.length === 0) {
-        return { pairIdx: task.pairIdx, forward: task.forward, pA: null, pB: null, calls: sampled.calls }
+      if (answers.length === 0 || (sampled.truncated && !allowTruncated)) {
+        return {
+          pairIdx: task.pairIdx,
+          forward: task.forward,
+          pA: null,
+          pB: null,
+          truncated: sampled.truncated,
+          calls: sampled.calls,
+        }
       }
-      const pA = meanOf(answers.map((a) => a.probabilities?.A ?? (a.choice === 'A' ? 1 : 0)))
-      const pB = meanOf(answers.map((a) => a.probabilities?.B ?? (a.choice === 'B' ? 1 : 0)))
-      return { pairIdx: task.pairIdx, forward: task.forward, pA, pB, calls: sampled.calls }
+      const pairProbs = answers.map(probPairOf)
+      const pA = meanOf(pairProbs.map((x) => x.pA))
+      const pB = meanOf(pairProbs.map((x) => x.pB))
+      return {
+        pairIdx: task.pairIdx,
+        forward: task.forward,
+        pA,
+        pB,
+        truncated: sampled.truncated,
+        calls: sampled.calls,
+      }
     },
     opts.signal,
   )
 
   const byPair: { fwd?: DirectionOutcome; rev?: DirectionOutcome }[] = pairDefs.map(() => ({}))
   let calls = 0
+  let anyTruncated = false
   for (const out of outcomes) {
     calls += out.calls
+    if (out.truncated) anyTruncated = true
     if (out.forward) byPair[out.pairIdx]!.fwd = out
     else byPair[out.pairIdx]!.rev = out
   }
@@ -1004,11 +1084,21 @@ export async function tournament<T>(
     const { i, j } = pairDefs[p]!
     const { fwd, rev } = byPair[p]!
     const pairCalls = (fwd?.calls ?? 0) + (rev?.calls ?? 0)
+    const pairTruncated = Boolean(fwd?.truncated || rev?.truncated)
 
     if (swap) {
       if (!fwd || !rev || fwd.pA === null || fwd.pB === null || rev.pA === null || rev.pB === null) {
         missingPairs++
-        pairs.push({ i, j, pI: null, pJ: null, orderBias: null, missing: true, calls: pairCalls })
+        pairs.push({
+          i,
+          j,
+          pI: null,
+          pJ: null,
+          orderBias: null,
+          missing: true,
+          truncated: pairTruncated,
+          calls: pairCalls,
+        })
         continue
       }
       // In fwd = (i, j): A is i, B is j. In rev = (j, i): A is j, B is i.
@@ -1017,16 +1107,34 @@ export async function tournament<T>(
       const orderBias = Math.abs(fwd.pA - rev.pB)
       matrix[i]![j] = pI
       matrix[j]![i] = pJ
-      pairs.push({ i, j, pI, pJ, orderBias, missing: false, calls: pairCalls })
+      pairs.push({ i, j, pI, pJ, orderBias, missing: false, truncated: pairTruncated, calls: pairCalls })
     } else {
       if (!fwd || fwd.pA === null || fwd.pB === null) {
         missingPairs++
-        pairs.push({ i, j, pI: null, pJ: null, orderBias: null, missing: true, calls: pairCalls })
+        pairs.push({
+          i,
+          j,
+          pI: null,
+          pJ: null,
+          orderBias: null,
+          missing: true,
+          truncated: pairTruncated,
+          calls: pairCalls,
+        })
         continue
       }
       matrix[i]![j] = fwd.pA
       matrix[j]![i] = fwd.pB
-      pairs.push({ i, j, pI: fwd.pA, pJ: fwd.pB, orderBias: null, missing: false, calls: pairCalls })
+      pairs.push({
+        i,
+        j,
+        pI: fwd.pA,
+        pJ: fwd.pB,
+        orderBias: null,
+        missing: false,
+        truncated: pairTruncated,
+        calls: pairCalls,
+      })
     }
   }
 
@@ -1075,6 +1183,7 @@ export async function tournament<T>(
     pairs,
     margin,
     missingPairs,
+    truncated: anyTruncated,
     calls,
   }
 }
@@ -1138,6 +1247,8 @@ export interface ImproveOptions<T> extends DecideOptions {
   maxSteps?: number
   /** Default `3` for `improve` so ~0.04 jitter averages down before accept/reject decisions. */
   samples?: number
+  /** Minimum valid samples per defect required to trust a measurement. Default `Math.ceil(samples / 2)`. */
+  minValidSamples?: number
   represent?: Represent<T>
 }
 
@@ -1161,6 +1272,8 @@ export interface ImproveStep<T> {
   reason: ImproveStepReason
   checkReason?: string
   candidate?: T
+  truncated?: boolean
+  validSamples?: Record<string, number>
   calls: number
 }
 
@@ -1171,14 +1284,17 @@ export interface ImproveResult<T> {
   acceptedSteps: number
   steps: number
   stoppedReason: 'converged' | 'max_steps' | 'no_mutation' | 'initial_missing'
+  truncated: boolean
   trace: ImproveStep<T>[]
   calls: number
 }
 
 interface EvaluatedDefects {
   missing: boolean
+  truncated: boolean
   defects: Record<string, number> | null
   variance: Record<string, number>
+  validSamples: Record<string, number>
   calls: number
 }
 
@@ -1186,11 +1302,13 @@ async function runDiagnose<T>(
   item: T,
   stepIndex: number,
   opts: ImproveOptions<T>,
+  sharedDecide: Decide,
   samples: number,
+  minValidSamples: number,
 ): Promise<EvaluatedDefects> {
   throwIfAborted(opts.signal)
   if (typeof opts.diagnose === 'function') {
-    const raw = await opts.diagnose(item, { decide: opts.decide, samples, signal: opts.signal })
+    const raw = await opts.diagnose(item, { decide: sharedDecide, samples, signal: opts.signal })
     const isStructured =
       typeof raw === 'object' &&
       raw !== null &&
@@ -1201,18 +1319,17 @@ async function runDiagnose<T>(
     const calls = isStructured ? ((raw as CustomDiagnosis).calls ?? 0) : 0
     const variance = isStructured ? ((raw as CustomDiagnosis).variance ?? {}) : {}
     const names = Object.keys(map)
-    if (names.length === 0) {
-      throw new TypeError('improve: diagnose must return at least one defect probability')
-    }
     const defects: Record<string, number> = {}
+    const validSamples: Record<string, number> = {}
     for (const name of names) {
       const p = map[name]
       if (p === null || typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1) {
-        return { missing: true, defects: null, variance, calls }
+        return { missing: true, truncated: false, defects: null, variance, validSamples, calls }
       }
       defects[name] = p
+      validSamples[name] = samples
     }
-    return { missing: false, defects, variance, calls }
+    return { missing: false, truncated: false, defects, variance, validSamples, calls }
   }
 
   const entries = Object.entries(opts.diagnose)
@@ -1245,15 +1362,17 @@ async function runDiagnose<T>(
     }
   }
 
-  const sampled = await askSampled(opts.decide, requestWithOptions(rep, questions, opts), { ...opts, samples })
+  const sampled = await askSampled(sharedDecide, requestWithOptions(rep, questions, opts), { ...opts, samples })
   const defects: Record<string, number> = {}
   const variance: Record<string, number> = {}
+  const validSamples: Record<string, number> = {}
   let anyMissing = false
 
   for (const [qKey, name] of Object.entries(keyToName)) {
     const bucket = sampled.questions[qKey]!
     const vals = (bucket.valid as NoulAnswer[]).map((a) => a.noul)
-    if (vals.length === 0) {
+    validSamples[name] = vals.length
+    if (vals.length < minValidSamples) {
       anyMissing = true
       variance[name] = 0
     } else {
@@ -1264,14 +1383,17 @@ async function runDiagnose<T>(
 
   return {
     missing: anyMissing,
+    truncated: sampled.truncated,
     defects: anyMissing ? null : defects,
     variance,
+    validSamples,
     calls: sampled.calls,
   }
 }
 
-function worstDefectOf(defects: Record<string, number>): { name: string; probability: number } {
+function worstDefectOf(defects: Record<string, number>): { name: string; probability: number } | null {
   const entries = Object.entries(defects)
+  if (entries.length === 0) return null
   let bestName = entries[0]![0]
   let bestProb = entries[0]![1]
   for (let i = 1; i < entries.length; i++) {
@@ -1286,14 +1408,18 @@ function worstDefectOf(defects: Record<string, number>): { name: string; probabi
 
 /**
  * Noise-aware critique-guided local repair loop.
- * Defaults to `samples: 3`, `minDrop: 0.08`, and proportional `maxDefectRise` so ~0.04 stochastic jitter
- * never masquerades as a real improvement, and refused evaluations are never mistaken for `0.0` defect.
+ * Defaults to `samples: 3`, `minDrop: 0.08`, `minValidSamples: ceil(samples / 2)`, and proportional
+ * `maxDefectRise` so ~0.04 stochastic jitter never masquerades as a real improvement, and refused
+ * evaluations are never mistaken for `0.0` defect.
  */
 export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<ImproveResult<T>> {
   const samples = opts.samples ?? 3
+  const minValidSamples = opts.minValidSamples ?? Math.ceil(samples / 2)
   const minDrop = opts.minDrop ?? 0.08
   const target = opts.target ?? 0.15
   const maxSteps = opts.maxSteps ?? 5
+  const parallel = opts.parallel ?? DEFAULT_PARALLEL
+  const sharedDecide = limitDecide(opts.decide, parallel)
   const riseLimit =
     typeof opts.maxDefectRise === 'function'
       ? opts.maxDefectRise
@@ -1301,6 +1427,11 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
         ? () => opts.maxDefectRise as number
         : (drop: number) => drop * 0.5
 
+  if (!Number.isInteger(minValidSamples) || minValidSamples < 1 || minValidSamples > samples) {
+    throw new RangeError(
+      `improve: minValidSamples must be an integer in [1, samples (${samples})], got ${String(minValidSamples)}`,
+    )
+  }
   if (!Number.isFinite(minDrop) || minDrop < 0 || minDrop > 1) {
     throw new RangeError(`improve: minDrop must be in [0, 1], got ${String(minDrop)}`)
   }
@@ -1309,8 +1440,10 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
   }
 
   let calls = 0
-  const initialEval = await runDiagnose(initial, 0, opts, samples)
+  let truncated = false
+  const initialEval = await runDiagnose(initial, 0, opts, sharedDecide, samples, minValidSamples)
   calls += initialEval.calls
+  if (initialEval.truncated) truncated = true
   if (initialEval.missing || !initialEval.defects) {
     return {
       value: initial,
@@ -1319,6 +1452,7 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
       acceptedSteps: 0,
       steps: 0,
       stoppedReason: 'initial_missing',
+      truncated,
       trace: [],
       calls,
     }
@@ -1334,7 +1468,7 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
   for (let step = 1; step <= maxSteps; step++) {
     throwIfAborted(opts.signal)
     const worst = worstDefectOf(currentDefects)
-    if (worst.probability <= target) {
+    if (!worst || worst.probability <= target) {
       return {
         value: current,
         initialDefects,
@@ -1342,6 +1476,7 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
         acceptedSteps,
         steps: trace.length,
         stoppedReason: 'converged',
+        truncated,
         trace,
         calls,
       }
@@ -1375,6 +1510,7 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
         acceptedSteps,
         steps: trace.length,
         stoppedReason: 'no_mutation',
+        truncated,
         trace,
         calls,
       }
@@ -1402,8 +1538,9 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
       }
     }
 
-    const candEval = await runDiagnose(candidate, step, opts, samples)
+    const candEval = await runDiagnose(candidate, step, opts, sharedDecide, samples, minValidSamples)
     calls += candEval.calls
+    if (candEval.truncated) truncated = true
 
     if (candEval.missing || !candEval.defects) {
       trace.push({
@@ -1417,6 +1554,8 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
         accepted: false,
         reason: 'missing',
         candidate,
+        truncated: candEval.truncated,
+        validSamples: candEval.validSamples,
         calls: candEval.calls,
       })
       continue
@@ -1424,31 +1563,17 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
 
     const beforeDefects = { ...currentDefects }
     const afterDefects = candEval.defects
-    const missingAnyKey = Object.keys(beforeDefects).some((name) => afterDefects[name] === undefined)
-    if (missingAnyKey) {
-      trace.push({
-        step,
-        targetDefect: worst.name,
-        before: beforeDefects,
-        after: null,
-        drop: null,
-        maxRise: null,
-        allowedRise: null,
-        accepted: false,
-        reason: 'missing',
-        candidate,
-        calls: candEval.calls,
-      })
-      continue
-    }
 
-    const beforeTarget = beforeDefects[worst.name]!
-    const afterTarget = afterDefects[worst.name]!
+    // Compare across the union of defect keys so newly introduced defects are caught as regressions,
+    // and resolved defects omitted by a sparse custom diagnose count as 0.
+    const allDefectNames = new Set([...Object.keys(beforeDefects), ...Object.keys(afterDefects)])
+    const beforeTarget = beforeDefects[worst.name] ?? 0
+    const afterTarget = afterDefects[worst.name] ?? 0
     const drop = beforeTarget - afterTarget
     let maxRise = 0
-    for (const [name, beforeVal] of Object.entries(beforeDefects)) {
+    for (const name of allDefectNames) {
       if (name === worst.name) continue
-      const rise = afterDefects[name]! - beforeVal
+      const rise = (afterDefects[name] ?? 0) - (beforeDefects[name] ?? 0)
       if (rise > maxRise) maxRise = rise
     }
     const allowedRise = Math.max(0, riseLimit(Math.max(0, drop)))
@@ -1465,6 +1590,8 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
         accepted: false,
         reason: 'insufficient_drop',
         candidate,
+        truncated: candEval.truncated,
+        validSamples: candEval.validSamples,
         calls: candEval.calls,
       })
       continue
@@ -1482,6 +1609,8 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
         accepted: false,
         reason: 'regression',
         candidate,
+        truncated: candEval.truncated,
+        validSamples: candEval.validSamples,
         calls: candEval.calls,
       })
       continue
@@ -1502,6 +1631,8 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
       accepted: true,
       reason: 'accepted',
       candidate,
+      truncated: candEval.truncated,
+      validSamples: candEval.validSamples,
       calls: candEval.calls,
     })
   }
@@ -1513,7 +1644,8 @@ export async function improve<T>(initial: T, opts: ImproveOptions<T>): Promise<I
     finalDefects: { ...currentDefects },
     acceptedSteps,
     steps: trace.length,
-    stoppedReason: finalWorst.probability <= target ? 'converged' : 'max_steps',
+    stoppedReason: !finalWorst || finalWorst.probability <= target ? 'converged' : 'max_steps',
+    truncated,
     trace,
     calls,
   }
@@ -1575,8 +1707,19 @@ export interface Decider {
  * so every primitive and combinator can be called without repeating `{ decide }`.
  */
 export function decider(decide: Decide, defaults: BoundDefaults = {}): Decider {
-  const merge = <O extends DecideOptions>(opts?: OmitDecide<O>): O =>
-    ({ ...defaults, ...opts, decide: opts?.decide ?? decide }) as O
+  const merge = <O extends DecideOptions>(opts?: OmitDecide<O>): O => {
+    const merged: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(defaults)) {
+      if (v !== undefined) merged[k] = v
+    }
+    merged.decide = decide
+    if (opts) {
+      for (const [k, v] of Object.entries(opts)) {
+        if (v !== undefined) merged[k] = v
+      }
+    }
+    return merged as unknown as O
+  }
 
   function boundEstimate(item: Item, spec: ForecastSpec, opts?: OmitDecide<DecideOptions>): Promise<ForecastResult>
   function boundEstimate(item: Item, spec: EstimateSpec, opts?: OmitDecide<DecideOptions>): Promise<EstimateResult>

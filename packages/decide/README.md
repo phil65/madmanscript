@@ -137,5 +137,6 @@ OPENROUTER_API_KEY=... bun packages/decide/examples/triage-and-rank.ts --live
 | `extract(item, spec, opts)` | `extract_*`, `multi_extract_*` | `{ value, missing, pNull, variance, samples, calls }` |
 | `estimate(item, spec, opts)` | `extract_estimate`, `extract_forecast` | Distribution or forecast series `{ value, mean, median, p10, p90, ..., missing, variance, samples, calls }` |
 | `askSampled(decide, request, opts)` | any `DecisionRequest` | Validated multi-sample buckets `{ questions, calls, truncated, model }` |
-| `mapLimit(items, limit, fn, signal?)` | — | Order-preserving bounded concurrency with `AbortSignal` |
+| `mapLimit(items, limit, fn, signal?)` | — | Order-preserving bounded concurrency with fail-fast sibling cancellation |
+| `limitDecide(decide, limit)` | — | Wraps a `Decide` transport with a shared concurrency semaphore |
 | `assetOf(input, format?)` | — | Data URL, raw base64, or `Uint8Array` → `DecisionAsset` (browser-safe) |
