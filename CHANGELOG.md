@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
 - `optionFields`, for `openFile` and `optionsIn`: a host lets options have fields of its own, such as `axis`, each with its check.
 - README: how to use `generatorOf`, and that parameters of host functions need a type.
 
