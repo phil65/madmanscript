@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- `optionFields`, for `openFile` and `optionsIn`: a host lets options have fields of its own, such as `axis`, each with its check.
+- README: how to use `generatorOf`, and that parameters of host functions need a type.
+
 ## [0.1.0] - 2027-01-01
 
 - First version: `openFile`, `generatorOf`, `codeOf` and the options, taken from formhouse's `src/sandbox`, with the host

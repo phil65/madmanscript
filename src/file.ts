@@ -10,6 +10,7 @@ import { checked, type Kinds, type PortFault, type Ports, wrongPorts } from './p
 import { type Run, type StartOptions, startRun } from './run.js'
 import {
   optionFaults,
+  type OptionFields,
   optionsIn,
   type Options,
   type OptionsSchema,
@@ -40,6 +41,8 @@ export interface FileOptions extends GeneratorOptions {
   exports?: readonly string[]
   /** What `{ kind: 'house' }` means in `input` and `gives`: says what is wrong with such a value. */
   kinds?: Kinds
+  /** Further fields that an option may have in this kind of file, such as `axis`: each says what is wrong with its value. */
+  optionFields?: OptionFields
 }
 
 export interface MakeOptions extends RunOptions {
@@ -97,14 +100,14 @@ export interface OpenFile {
  * line when that can't be done.
  */
 export async function openFile(text: string, options: FileOptions, limits: RunOptions = {}): Promise<OpenFile> {
-  const { exports = [], kinds = {}, ...rest } = options
+  const { exports = [], kinds = {}, optionFields, ...rest } = options
   const generator = generatorOf(text, rest)
   const all = await generator.constants(['meta', 'options', 'input', 'gives', ...exports], limits)
   const { meta, options: declared, ...others } = all
   // A host that asks for one of these names itself means something of its own by it.
   const ours = ['input', 'gives'].filter((name) => !exports.includes(name))
   const constants = Object.fromEntries(Object.entries(others).filter(([name]) => !ours.includes(name)))
-  const { options: own, wrong } = optionsIn(declared)
+  const { options: own, wrong } = optionsIn(declared, optionFields)
   if (wrong.length)
     throw new OptionsError(
       wrong.map(({ message, name }) => ({ option: name, message, line: generator.lineOf('options', name) })),

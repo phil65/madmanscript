@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { openFile, OptionsError } from '../src/index.js'
+import { openFile, type OptionFields, OptionsError } from '../src/index.js'
 
 const LIMITS = { timeout: 2000, most: 10_000 }
 const FILE = `export const meta = { about: 'A box' } as const
@@ -107,5 +107,59 @@ describe('an option', () => {
     const text = `export const options = {\n  floors: ${option},\n}\nexport default () => 1`
     const { faults } = await wrong(openFile(text, LIMITS))
     expect(faults).toEqual([{ option: 'floors', message: expect.stringContaining(message), line: 2 }])
+  })
+})
+
+describe('fields of the host', () => {
+  const optionFields: OptionFields = {
+    axis: (axis, { name, option, options }) => {
+      if (option.type !== 'number') return 'only a number can have an axis'
+      if (axis !== 'width' && axis !== 'height') return 'axis must be "width" or "height"'
+      const other = Object.keys(options).find(
+        (one) => one !== name && (options[one] as { axis?: unknown }).axis === axis,
+      )
+      return other && `"${other}" already has axis "${axis}"`
+    },
+  }
+  const fileOf = (options: string) =>
+    openFile(`export const options = {\n${options}\n}\nexport default (input, dice, set) => set`, {
+      ...LIMITS,
+      optionFields,
+    })
+  const sized = (name: string, more: string) => `${name}: { type: 'number', minimum: 1, maximum: 2, default: 1${more} }`
+
+  test('are there as written, and change nothing else', async () => {
+    const file = await fileOf([sized('wide', ", axis: 'width'"), sized('deep', '')].join(',\n'))
+    expect(file.options.wide).toHaveProperty('axis', 'width')
+    expect(file.schema.properties.wide).toHaveProperty('axis', 'width')
+    expect(await file.make(0, { set: { wide: 2 } })).toEqual({ wide: 2, deep: 1 })
+  })
+
+  test('are checked by the host, each with its line and beside what else is wrong', async () => {
+    const options = [
+      sized('wide', ", axis: 'width'"),
+      sized('broad', ", axis: 'width'"),
+      sized('tall', ", axis: 'up'"),
+      "open: { type: 'boolean', default: true, axis: 'depth' }",
+      // Wrong in itself, so it doesn't count as one that has this axis.
+      "high: { type: 'number', default: 1, axis: 'height' }",
+      sized('top', ", axis: 'height'"),
+    ]
+    const { faults } = await wrong(fileOf(options.join(',\n')))
+    expect(faults.map(({ option, message, line }) => [option, line, message])).toEqual([
+      ['wide', 2, 'option "wide": "broad" already has axis "width"'],
+      ['broad', 3, 'option "broad": "wide" already has axis "width"'],
+      ['tall', 4, 'option "tall": axis must be "width" or "height"'],
+      ['open', 5, 'option "open": only a number can have an axis'],
+      ['high', 6, expect.stringContaining('needs a minimum and a larger maximum')],
+    ])
+  })
+
+  test('are unknown without the host, and named with it', async () => {
+    const text = (field: string) => `export const options = { ${sized('wide', field)} }\nexport default () => 0`
+    expect((await wrong(openFile(text(", axis: 'width'"), LIMITS))).message).toContain('is called "axis"')
+    expect((await wrong(openFile(text(", axs: 'width'"), { ...LIMITS, optionFields }))).message).toContain(
+      'did you mean "axis"?',
+    )
   })
 })

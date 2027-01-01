@@ -10,6 +10,7 @@ export {
   MOST_OPTIONS,
   type Option,
   optionFaults,
+  type OptionFields,
   type Options,
   optionsIn,
   type OptionsOf,
