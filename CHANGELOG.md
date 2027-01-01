@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- `trusted` for a faster start of checked texts, `yielding` for helpers that give way to a file's own names, and `during`
+  for functions given to one `make`. `prepared` lets the host finish work before a call.
+- Files can no longer read or replace the names of a run or use `AbortSignal` and `AbortController` as a clock.
+  `lineOf` uses the text already read.
+
 ## [0.2.0] - 2027-01-01
 
 - `optionFields`, for `openFile` and `optionsIn`: a host lets options have fields of its own, such as `axis`, each with its check.

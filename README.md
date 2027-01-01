@@ -80,7 +80,7 @@ What is there inside:
 | --- | --- | --- |
 | `set` | every option, as it is set or else its default | everywhere |
 | `dice` | chance by name: `between`, `whole`, `pick`, `chance` | everywhere |
-| your `functions` | what the host lets it call; they answer at once | everywhere |
+| your `functions` | what the host lets it call | everywhere, or just inside the function with `during` |
 | `ask(message, fields?, { view }?)` | waits for an answer; gives the values, or `null` when declined | `start` |
 | `show(data, { view }?)` | shows something and goes on; `.update(data)` changes it | `start` |
 | `tools.name(input)` | calls a tool of the host and waits | `start` |
@@ -97,11 +97,14 @@ const file = await openFile(text, options)
 | --- | --- |
 | `timeout` | milliseconds of computing for one run |
 | `most` | bytes of what comes back, and of each thing that is shown, asked or handed to a tool |
-| `functions?` | what the file may call: functions, objects of them, and `lazy(() => …)` for a field worked out when read |
+| `functions?` | [functions of the host](#functions-of-the-host), also while reading the constants |
+| `during?` | names for one `make` only. Give their meanings as `functions` in that call |
+| `trusted?` | a [faster start](#a-faster-start) for a text the host vouches for. Off by default |
 | `exports?` | names of further constants this kind of file may have; they are in `file.constants`. With `input` or `gives` among them, these are left to you |
 | `kinds?` | what `{ kind: 'house' }` in `input` and `gives` means: `{ house: (value) => faults }`, a list of texts, empty when all is well |
 | `optionFields?` | further fields an option may have, each with its check: [Your own fields](#your-own-fields-of-an-option) |
 | `helpers?`, `refuse?` | functions for one `make` only that know their line; names to refuse, with the reason |
+| `yielding?` | those of the `helpers` that give way when a file declares the same name |
 
 | On the file | |
 | --- | --- |
@@ -114,12 +117,48 @@ const file = await openFile(text, options)
 | `file.together(items, …)` | many in one start, if possible |
 | `file.start(input, …)` | runs it and lets it talk |
 
-**Give the parameters of your `functions` a type**, best `unknown`: `{ measure: (text: unknown) => … }`. Without one TypeScript takes
-them for `never`, which fits everywhere, so a mistake in what you do with them still compiles. What comes is whatever the
-program wrote.
-
 **Most hosts need only `openFile`.** To check a file's constants yourself, or to put your own words to what is wrong, take
 [`generatorOf`](#in-single-steps-generatorof).
+
+### Functions of the host
+
+`Functions` is an object of functions, also in groups, with strings, numbers, booleans and `null` among them.
+Arguments come one by one. A function takes and gives back copies of plain data. An async function gives the program a
+promise to `await`. A field written as `lazy(() => …)` on an object is worked out each time it is read.
+
+**Give the parameters a type**, best `unknown`. Without one TypeScript takes them for `never`, which fits everywhere, so a
+mistake in what you do with them still compiles. What comes is whatever the program wrote.
+
+For a call that needs work done first, `prepared(call, before)` gives a `Prepared` to put in `functions`. The program
+waits for `before({ args, signal })` even without `await`. It gets all arguments as one list and a `Signal` that says
+when the call is stopped. If it throws, `call` is skipped. Otherwise `call` gets the arguments as usual.
+
+```ts
+import { openFile, prepared } from 'madmanscript'
+
+const file = await openFile('export default () => room("hall").width', { ...limits, during: ['room'] })
+const room = prepared(
+  (id: unknown) => rooms.get(String(id)),
+  async ({ args: [id], signal }) => {
+    await loadRoom(String(id), signal)
+  },
+)
+await file.make(null, { functions: { room } })
+```
+
+Only the names in `during` are taken from that call. Calling one before `export default function` runs is an error.
+Keep the functions given at opening repeatable, since the file runs again for each `make` and on replay.
+
+### A faster start
+
+Set `trusted: true` only for exact texts you have checked, such as files you ship. The host decides which ones.
+A changed copy needs checking again. **The fast start skips the guard for regular expressions.** Check that none can
+take too long, including any made from strings. The file must have no need of the guard or of the replacement for
+`localeCompare`, even through a name it puts together itself.
+
+The fast start changes a copy of `Math`, leaving the built-ins for the next run. The same rounding and dice apply.
+Files with host `functions` or `during` use the ordinary start, as do files with names that could get in the way of
+the copy or that use `localeCompare` directly.
 
 ### Your own fields of an option
 
@@ -152,7 +191,7 @@ await file.make({ width: 800 }, { set: { count: 5 }, seed: 'monday' })
 ```
 
 **The same input, options and seed give the same data**, in a browser as on a server. Takes `set`, `seed` (or `roll`, your
-own number for each name), `timeout`, `signal`, and `more` and `help` for hosts with helpers.
+own number for each name), `timeout`, `signal`, `functions` for `during`, and `more` and `help` for hosts with helpers.
 
 When the file declares `input` or `gives`, both are checked, and `input` gets its defaults. What doesn't fit is a `CodeError` such as
 `its input: plot.width must be a number from 6, got 4`, with the line of the declaration. The same goes for `start`.
@@ -281,7 +320,9 @@ if (!((clip as { seconds: number }).seconds > 0))
 await file.make(0.5, (name) => chance('monday', name)) // the input, and a number from 0 to 1 for each name that is rolled
 ```
 
-`make` takes `settings` as a third argument's field, what the function gets as `set`. `file.together` and `file.globals()` are there,
+`generatorOf` takes `timeout`, `most`, `trusted`, `functions`, `during`, `helpers`, `yielding` and `refuse` as for `openFile`.
+The third argument of `make` takes `settings` (what the function gets as `set`), `more` (its fourth argument), `functions`
+for `during`, `help(helper, name, fields, line)`, `timeout` and `signal`. `file.together` and `file.globals()` are there,
 too. Options that a file declares go through `optionsIn` and `valuesOf`.
 
 ## Limits
