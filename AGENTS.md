@@ -21,9 +21,9 @@ bun run test:pack   # the packed file in an empty folder
 - `src/options.ts`: what can be set, and the words for what is wrong with it. `src/file.ts`: all of it in one (`openFile`).
 - `src/declared.ts`: the entry `madmanscript/options`, which must not load the interpreter (a test holds that).
 - `src/run.ts`: a run that talks (`file.start`): events, answers, replay. `src/fields.ts`: what `ask` can ask for, just the
-  part of JSON Schema that MCP's elicitation takes. `src/a2ui.ts`: the entry `madmanscript/a2ui`, only data, imports only types.
+  part of JSON Schema that MCP's elicitation takes. `src/a2ui.ts`: a trial, not in the package; only data, imports only types (`docs/a2ui.md`).
 - `src/ports.ts`: what a file takes and gives (`input`, `gives`), on top of the fields of `fields.ts`.
-- `src/graph.ts`: the entry `madmanscript/graph`, which nothing else loads (a test holds that): opens the files of a graph and checks
+- `src/graph.ts`: a trial, not in the package (`docs/graph.md`), which nothing else loads (a test holds that): opens the files of a graph and checks
   it. `src/plan.ts`: the graph as data. `src/fits.ts`: whether two ports fit. `src/flow.ts`: runs it. `src/jobs.ts`: where programs
   run, here or in workers. `src/store.ts`: results that are kept.
 - `packages/mcp-sandbox/`: a package of its own that uses the core as anybody would (`dist/`: run `bun run build` first). All of
@@ -35,6 +35,6 @@ bun run test:pack   # the packed file in an empty folder
 
 - Bun does everything; no `tsc`, no Node-only scripts. One runtime dependency. No `==` pins.
 - Errors are read by agents: say what is wrong **and what to write instead**, with the line.
-- It has to run in a browser, too: nothing of Node or Bun in `src`.
-- The README has the whole API: change it with the code.
+- It has to run in Node and in a browser, too: nothing of Node or Bun in `src`.
+- The README has the whole API of the package: change it with the code.
 - User-visible changes get a line under `[Unreleased]` in `CHANGELOG.md`.

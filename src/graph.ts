@@ -1,5 +1,5 @@
 /**
- * Files joined to a graph: `madmanscript/graph`. The graph is plain data and is checked as a whole before anything runs.
+ * Files joined to a graph (a trial, not in the package). The graph is plain data and is checked as a whole before anything runs.
  * The same file, input, options and seed give the same, so programs run side by side and nothing is made twice.
  */
 import { type CodeError } from './code.js'

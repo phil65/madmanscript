@@ -1,6 +1,6 @@
 {
   "name": "madmanscript",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "One-file programs for agents: they say what they are, run without any reach, and can ask and show things while they run",
   "license": "MIT",
   "repository": {
@@ -10,7 +10,9 @@
   "bugs": {
     "url": "https://github.com/phil65/madmanscript/issues"
   },
+  "homepage": "https://github.com/phil65/madmanscript#readme",
   "engines": {
+    "node": ">=24",
     "bun": ">=1.5"
   },
   "type": "module",
@@ -26,25 +28,18 @@
       "types": "./dist/declared.d.ts",
       "import": "./dist/declared.js"
     },
-    "./a2ui": {
-      "types": "./dist/a2ui.d.ts",
-      "import": "./dist/a2ui.js"
-    },
-    "./graph": {
-      "types": "./dist/graph.d.ts",
-      "import": "./dist/graph.js"
-    },
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
+    "!dist/*.aot.ts",
     "docs/files.md",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun build src/index.ts src/declared.ts src/a2ui.ts src/graph.ts --splitting --outdir dist --root src --target browser --format esm --packages external --dts",
+    "build": "rm -rf dist && bun build src/index.ts src/declared.ts --splitting --outdir dist --root src --target browser --format esm --packages external --dts",
     "typecheck": "bun check --no-script",
     "lint": "bun lint --no-script --max-warnings=0 src test scripts examples packages",
     "fmt": "bun fmt --no-script src test scripts examples packages",
@@ -64,7 +59,6 @@
     "agent",
     "script",
     "mcp",
-    "a2ui",
     "human-in-the-loop"
   ],
   "compilerOptions": {

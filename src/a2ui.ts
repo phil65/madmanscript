@@ -1,5 +1,5 @@
 /**
- * What a run shows and asks as A2UI (https://a2ui.org, v1.0), for a host that can draw that: `madmanscript/a2ui`. Every
+ * What a run shows and asks as A2UI (https://a2ui.org, v1.0), for a host that can draw that (a trial, not in the package). Every
  * question gets a form, also when the program brought no surface of its own. It is only data: nothing here draws.
  */
 import type { Field, Fields } from './fields.js'
