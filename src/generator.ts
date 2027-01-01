@@ -7,13 +7,13 @@ import {
   type Code,
   CodeError,
   codeOf,
+  compiled,
   fail,
   type Functions,
-  globalsOf,
-  lineOf,
+  NameTaken,
+  randomName,
   reader,
   type RunOptions,
-  wordsOf,
 } from './code.js'
 
 export interface Generator {
@@ -42,18 +42,8 @@ interface MakeSettings extends RunOptions {
   settings?: Readonly<Record<string, unknown>>
   more?: unknown
   help?: Help
-}
-/** Code that stands before the file, and the functions it calls: there while the function of the file runs, and only then. */
-export interface Extra {
-  before: string
-  functions: readonly string[]
-}
-export interface Extended extends Generator {
-  make(
-    input: unknown,
-    roll: (name: string) => number,
-    options?: MakeSettings & { functions?: Functions; at?: (line: (stack: unknown) => number | undefined) => void },
-  ): Promise<unknown>
+  /** What the names in `during` mean for this call. */
+  functions?: Functions
 }
 
 /**
@@ -70,6 +60,8 @@ const CLOCK = 'there is no clock here: the same input always gives the same'
 /** In the place of what gives something else each time, or is there in some engines only; also for import and require. */
 const REFUSED = {
   Date: CLOCK,
+  AbortSignal: CLOCK,
+  AbortController: CLOCK,
   crypto: CLOCK,
   Buffer: 'there is no Buffer here',
   require: 'nothing can be loaded here: all it needs is in this file',
@@ -91,7 +83,8 @@ const oneLine = (code: string) => code.replace(/\n\s*/g, ' ')
  * between engines in the last digits: they are cut off. Texts are compared letter by letter, whatever language the host
  * speaks.
  */
-const STEADY = oneLine(`const __refuse = (what) => function () { throw new Error(what) };
+const steady = (letters: string) =>
+  oneLine(`const __refuse = (what) => function () { throw new Error(what) };
   const __clock = "${CLOCK}";
   class Date { constructor() { throw new Error(__clock) } static now() { throw new Error(__clock) } }
   (() => {
@@ -102,21 +95,28 @@ const STEADY = oneLine(`const __refuse = (what) => function () { throw new Error
       Math[name] = (...given) => cut(own(...given));
     }
     Math.random = __refuse("Math.random is another number each time: take dice.between(name, from, to)");
-    String.prototype.localeCompare = function (other) {
-      const [a, b] = [String(this), String(other)];
-      return a < b ? -1 : a > b ? 1 : 0;
-    };
+    ${letters}
   })();
   const crypto = { randomUUID: __refuse(__clock), getRandomValues: __refuse(__clock) };`)
 
-/** Every number has a name, so one more decision changes none of the others. */
-const DICE = oneLine(`const __dice = {
-    between: (name, from, to) => from + (to - from) * __roll(name),
-    whole: (name, from, to) => from + Math.floor(__roll(name) * (to - from + 1)),
-    pick: (name, list) => list[Math.floor(__roll(name) * list.length)],
-    chance: (name, share) => __roll(name) < share,
+const STEADY = steady(`String.prototype.localeCompare = function (other) {
+    const [a, b] = [String(this), String(other)];
+    return a < b ? -1 : a > b ? 1 : 0;
   };`)
-const BEFORE = `${STEADY} ${DICE}`
+/** Leave the built-ins alone so the interpreter can use them again on the next start. */
+const copied = (math: string) =>
+  `import ${math} from "Math"; const Math = Object.defineProperties({}, Object.getOwnPropertyDescriptors(${math})); ${steady('')}`
+// Imports can reach the original Math. Its tag, the guard and the length of the first line can also be noticed.
+const NEEDS_ORDINARY =
+  /\bimport\b(?!\s+type\b)|\b(?:RegExp|localeCompare)\b|\.\s*stack\b|\bMath\b(?!\s*\.)|\bMath\s*\.\s*toString\b/
+
+/** The file can read a function as text. Keep the name we call it with outside of it. */
+const DICE = oneLine(`(roll => ({
+    between: (name, from, to) => from + (to - from) * roll(name),
+    whole: (name, from, to) => from + Math.floor(roll(name) * (to - from + 1)),
+    pick: (name, list) => list[Math.floor(roll(name) * list.length)],
+    chance: (name, share) => roll(name) < share,
+  }))`)
 
 /**
  * For many calls in one run. The file stands in a function, so that all it declares is new for each call; what is left are the
@@ -149,16 +149,18 @@ const frozen = (names: readonly string[]) =>
       freeze(one);
     }
   })();`)
-const DICE_AT = `const __diceAt = (at) => { const __roll = (name) => __rollAt(at, name); ${DICE} return __dice };`
 /** Those a file begins with: they mean nothing, but can't stand in a function. */
 const TYPES_FIRST = /^(?:\s*import type [^'"`;]*['"][^'"\n]*['"];?)+/
 /** How many results of the largest size one run for many may give back. */
 const TOGETHER = 20
 
 /** Each notes where it was called: an error has its line by itself, but what is told later doesn't. */
-const helping = (names: readonly string[]) =>
+const helping = (names: readonly string[], host: string) =>
   names
-    .map((name) => ` const ${name} = (...given) => __help("${name}", given[0], given[1], new Error("").stack);`)
+    .map(
+      (name) =>
+        ` const ${name} = (help => (...given) => help("${name}", given[0], given[1], new Error("").stack))(${host}.helped);`,
+    )
     .join('')
 
 /** Letters of a text; the largest style anybody has written had 80,000. */
@@ -227,33 +229,77 @@ export interface GeneratorOptions {
   timeout: number
   /** Bytes of what one call gives back. */
   most: number
+  /** A text the host vouches for: it needs no guard for regular expressions. */
+  trusted?: boolean
   /** What the file may call, also outside of its function. The same for the same each time: that is up to the host. */
   functions?: Functions
   /** Names of functions that are there for one `make` only, which says what they do (`help`), with the line of each call. */
   helpers?: readonly string[]
+  /** Helpers that give way to a name the file has for itself. */
+  yielding?: readonly string[]
+  /** Names for one `make` only. It gives their meanings as `functions`. */
+  during?: readonly string[]
   /** Names that mean something elsewhere, and why not here. */
   refuse?: Readonly<Record<string, string>>
 }
 
 /** Reads such a file; throws a `CodeError` when that can't be done. */
-export const generatorOf = (source: string, options: GeneratorOptions): Generator =>
-  extended(source, options, { before: '', functions: [] })
+export const generatorOf = (source: string, options: GeneratorOptions): Generator => extended(source, options)
 
 export function extended(
   source: string,
-  { helpers = [], refuse = {}, functions, ...options }: GeneratorOptions,
-  extra: Extra,
-): Extended {
+  {
+    trusted,
+    helpers = [],
+    yielding = [],
+    refuse = {},
+    functions = {},
+    during: names = [],
+    ...options
+  }: GeneratorOptions,
+  extra?: { name: string; before: string },
+): Generator & { lineIn(stack: unknown): number | undefined } {
   if (source.length > LONGEST) throw new CodeError(`it is longer than ${LONGEST / 1000},000 letters`, undefined, 'read')
   const { text, constants, main } = withoutExports(source, options.timeout)
-  const after = `if (__asked !== null) { const __all = { ${constants.join(', ')} }; return Object.fromEntries(__asked.map((name) => [name, __all[name]])) } if (typeof ${main} !== 'function') throw new Error('what "export default" stands before is no function'); return ${main}(__input, __dice, __settings, __more)`
-  const code = codeOf(text, {
-    ...options,
-    foreign: true,
-    typescript: true,
-    before: BEFORE + helping(helpers) + extra.before,
-    after,
-  })
+  // Neither the file nor a function of the host can know these names when it is written.
+  const secret = randomName()
+  const host = `host_${secret}`
+  const data = `data_${secret}`
+  const dice = `dice_${secret}`
+  const during = extra ? [...names, extra.name] : [...names]
+  const begin = during.length ? `${host}.begin();` : ''
+  const after = oneLine(`
+    if (${data}.asked !== null) return ((all) => Object.fromEntries(${data}.asked.map((name) => [name, all[name]])))({ ${constants.join(', ')} });
+    if (typeof ${main} !== 'function') throw new Error('what "export default" stands before is no function');
+    ${begin} return ${main}(${data}.input, ${dice}, ${data}.settings, ${data}.more)`)
+  // A host name could hide a built-in needed for the copy.
+  const fast =
+    trusted === true &&
+    !during.length &&
+    !Object.keys(functions).length &&
+    ![...helpers, ...Object.keys(refuse)].some((name) => ['Math', 'Object', 'String'].includes(name)) &&
+    !NEEDS_ORDINARY.test(text)
+  const codeWith = (names: readonly string[], copy: boolean): ReturnType<typeof compiled> => {
+    const first = copy ? copied(`math_${secret}`) : STEADY
+    const before = `${first} const ${dice} = ${DICE}(${host}.rolls);${helping(names, host)}${extra?.before ?? ''}`
+    try {
+      const code = compiled(text, { ...options, foreign: !copy, typescript: true, before, after })
+      // Whole words of the code: neither "facadeObject" nor a comment is one. Looking through all of it is the slow part.
+      const isOwn = (name: string) =>
+        new RegExp(`\\b${name}\\b`).test(text) && !code.globals().includes(name) && code.words().has(name)
+      if (copy && ['Object', 'String'].some(isOwn)) return codeWith(names, false)
+      return code
+    } catch (error) {
+      if (!(error instanceof NameTaken)) throw error
+      if (copy && error.twice === 'Math') return codeWith(names, false)
+      if (!yielding.includes(error.twice) || !names.includes(error.twice)) throw error
+      return codeWith(
+        names.filter((name) => name !== error.twice),
+        copy,
+      )
+    }
+  }
+  const code = codeWith(helpers, fast)
   if (!main) throw new CodeError(NO_FUNCTION, undefined, 'read')
   const nameOf = (name: unknown) => {
     if (typeof name === 'string' || typeof name === 'number') return String(name)
@@ -261,19 +307,25 @@ export function extended(
   }
   let many: Code | undefined | null
   const forMany = (): Code | null => {
-    const own = globalsOf(text).filter((name) => !HARMLESS.includes(name))
-    const words = wordsOf(text)
-    if (helpers.length || !own.every((name) => Object.hasOwn(functions ?? {}, name))) return null
+    const own = code.globals().filter((name) => !HARMLESS.includes(name))
+    if (helpers.length || during.length || !own.every((name) => Object.hasOwn(functions, name))) return null
+    const words = code.words()
     if (NOTICING.some((word) => words.has(word))) return null
     try {
       const inside = text.replace(TYPES_FIRST, (types) => types.replace(/\S/g, ' '))
+      // The loop is outside the file's scope. Even its stack has no name of ours in it.
+      const each = oneLine(`return (async (file) => {
+        const made = [];
+        for (let i = 0; i < ${data}.length; i++) made.push(await file(${data}[i], ${DICE}(name => ${host}.rollAt(i, name))));
+        return made
+      })(async (item_${secret}, ${dice}) => { `)
       return codeOf(inside, {
         ...options,
         most: options.most * TOGETHER,
         foreign: true,
         typescript: true,
-        before: `${STEADY} ${frozen([...HARMLESS, ...own])} ${DICE_AT} const __file = async (__input, __dice, __settings) => { `,
-        after: `return ${main}(__input, __dice, __settings) }; const __made = []; for (let i = 0; i < __items.length; i++) __made.push(await __file(__items[i].input, __diceAt(i), __items[i].settings)); return __made`,
+        before: `${STEADY} ${frozen([...HARMLESS, ...own])} ${each}`,
+        after: `return ${main}(item_${secret}.input, ${dice}, item_${secret}.settings) })`,
       })
     } catch {
       // What only a whole file can have, such as an import further down.
@@ -282,44 +334,58 @@ export function extended(
   }
   const tooMuch = (what: string) => new CodeError(`${what} more than ${options.most / 1000} kB`, undefined, 'run')
   // What is refused stays refused, whatever the host calls its functions.
-  const always = { ...functions, ...refusing({ ...REFUSED, ...refuse }) }
+  const refused = refusing({ ...REFUSED, ...refuse })
   const early = (helper: unknown) => {
     throw fail(`${String(helper)}() is called outside of "export default function": only what that gives back counts`)
   }
-  const notYet = Object.fromEntries(
-    extra.functions.map((name) => [
-      name,
-      () => {
-        throw fail('ask, show and tools are only there inside of "export default function"')
-      },
-    ]),
-  )
+  const tooEarly = (name: string) =>
+    name === extra?.name
+      ? 'ask, show and tools are only there inside of "export default function"'
+      : `${name} is there only while "export default function" runs`
+  const notYet = refusing(Object.fromEntries(during.map((name) => [name, tooEarly(name)])))
+  const always = { ...functions, ...notYet, ...refused }
+  const lineIn = (stack: unknown) => code.lineIn(String(stack))
   return {
     constants: async (names, more) => {
       // The file runs also when it has none of them: it may fail before anything is asked.
       const known = names.filter((name) => constants.includes(name))
       const { value, cut } = await code(
         {
-          functions: { ...always, ...notYet, __roll: () => 0, __help: early },
-          data: { __asked: known, __input: null, __settings: undefined, __more: undefined },
+          functions: { ...always, [host]: { rolls: () => 0, helped: early } },
+          data: { [data]: { asked: known } },
         },
         more,
       )
       if (cut) throw tooMuch(`${known.join(' and ')} is`)
       return value as Record<string, unknown>
     },
-    lineOf: (name, field) => lineOf(text, name, field),
-    globals: () => globalsOf(text),
-    make: async (input, roll, { settings, more, help, functions: own, at, ...limits } = {}) => {
-      at?.((stack) => code.lineIn(String(stack)))
+    lineIn,
+    lineOf: code.lineOf,
+    globals: code.globals,
+    make: async (input, roll, { settings, more, help, functions: own = {}, ...limits } = {}) => {
+      let running = false
+      const begin = () => {
+        running = true
+      }
+      const check = (name: string) => {
+        if (!running && during.includes(name)) throw fail(tooEarly(name))
+      }
+      const given = Object.fromEntries(
+        Object.entries(own).filter(([name]) => during.includes(name) && !Object.hasOwn(refused, name)),
+      )
       const helped = (helper: unknown, name: unknown, fields: unknown, stack: unknown) =>
-        help?.(String(helper), name, fields, code.lineIn(String(stack)))
+        help?.(String(helper), name, fields, lineIn(stack))
       const { value, cut } = await code(
         {
-          functions: { ...always, ...own, __roll: (name: unknown) => roll(nameOf(name)), __help: helped },
-          data: { __asked: null, __input: input, __settings: settings, __more: more },
+          functions: {
+            ...always,
+            ...given,
+            [host]: { begin, rolls: (name: unknown) => roll(nameOf(name)), helped },
+          },
+          data: { [data]: { asked: null, input, settings, more } },
         },
         limits,
+        during.length ? check : undefined,
       )
       if (cut) throw tooMuch('it gives back')
       return value
@@ -331,8 +397,8 @@ export function extended(
       try {
         const { value, cut } = await many(
           {
-            functions: { ...always, __rollAt: rollAt },
-            data: { __items: items.map(({ input }) => ({ input, settings: { ...settings } })) },
+            functions: { ...always, [host]: { rollAt } },
+            data: { [data]: items.map(({ input }) => ({ input, settings: { ...settings } })) },
           },
           { ...(signal && { signal }) },
         )

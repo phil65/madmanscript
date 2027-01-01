@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'bun:test'
-import { codeOf, fail, type Functions, lazy } from '../src/index.js'
+import { codeOf, fail, type Functions, lazy, prepared, type Signal } from '../src/index.js'
 
 const LIMITS = { timeout: 1000, most: 10_000 }
 const run = (source: string, functions: Functions, data?: Record<string, unknown>) =>
@@ -31,6 +31,51 @@ describe('a program without a file', () => {
     }
     expect((await run('try { stop() } catch (error) { return error.message }', functions)).value).toBe('not today')
     await expect(run('const a = 1\nstop()', functions)).rejects.toMatchObject({ line: 2, kind: 'run' })
+    const bad = () => {
+      throw new Error('bad wall')
+    }
+    expect((await run('try { bad() } catch (e) { return e.message }', { bad })).value).toBe('bad wall')
+    await expect(run('\nbad()', { bad })).rejects.toMatchObject({ message: 'bad wall', line: 2 })
+  })
+
+  test('tells the first line apart from what the host put before it', async () => {
+    const first = (before: string) => codeOf('missing()', { ...LIMITS, before })({})
+    await expect(first('missing();')).rejects.toMatchObject({ line: undefined })
+    await expect(first('const x = 1;')).rejects.toMatchObject({ line: 1 })
+  })
+
+  test('waits for preparations without await, and gets a promise from an async function', async () => {
+    let ready = ''
+    const build = prepared(
+      (id: string) => ({ id, ready }),
+      async ({ args: [id], signal }) => {
+        await Promise.resolve()
+        signal.throwIfAborted()
+        if (!id) throw fail('give a room')
+        ready = String(id)
+      },
+    )
+    const functions = { house: { build, read: async (id: string) => ({ id }) } }
+    const text = 'const p = house.read("b"); return [house.build("a"), typeof p.then, (await p).id, house.build.name]'
+    expect((await run(text, functions)).value).toEqual([{ id: 'a', ready: 'a' }, 'function', 'b', 'build'])
+    await expect(run('\nhouse.build()', functions)).rejects.toMatchObject({ message: 'give a room', line: 2 })
+  })
+
+  test('stops a preparation with the run', async () => {
+    const stop = new AbortController()
+    const started = Promise.withResolvers<Signal>()
+    const build = prepared(
+      () => 1,
+      ({ signal }) => {
+        started.resolve(signal)
+        return new Promise<void>(() => {})
+      },
+    )
+    const result = codeOf('build()', LIMITS)({ functions: { build } }, { signal: stop.signal })
+    const signal = await started.promise
+    stop.abort()
+    await expect(result).rejects.toThrow()
+    expect(signal.aborted).toBe(true)
   })
 
   test('changes nothing of the host', async () => {

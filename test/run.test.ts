@@ -85,6 +85,15 @@ describe('a question', () => {
 })
 
 describe('what is shown', () => {
+  test('only the wrappers know the names of the host calls', async () => {
+    const text = `show([typeof __call, typeof __show, typeof __input])
+      return [String(show), String(ask), String(tools.read), new Error().stack]`
+    const once = () => play(text, undefined, { tools: { read: () => 1 } })
+    const { events, result } = await once()
+    expect(events[0]).toMatchObject({ data: ['undefined', 'undefined', 'undefined'] })
+    expect(result).toEqual((await once()).result)
+  })
+
   test('goes on at once and can be changed', async () => {
     const { events, result } = await play(
       `const bar = show({ done: 0 })\nbar.update({ done: 1 })\nshow('text')\nreturn 5`,

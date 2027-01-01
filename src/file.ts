@@ -3,7 +3,7 @@
  * `export const input` and `export const gives` (what goes in and what comes out) and one `export default function (input, dice, set)`. This is the short way to use one; `generatorOf` and `optionsIn`
  * are the same in single steps, for a host that wants to say its own words about what is wrong.
  */
-import { CodeError, type RunOptions } from './code.js'
+import { CodeError, type Functions, type RunOptions } from './code.js'
 import { chance } from './dice.js'
 import { type GeneratorOptions, generatorOf, type Help } from './generator.js'
 import { checked, type Kinds, type PortFault, type Ports, wrongPorts } from './ports.js'
@@ -56,6 +56,8 @@ export interface MakeOptions extends RunOptions {
   more?: unknown
   /** What the `helpers` do. */
   help?: Help
+  /** What the names in `during` mean for this call. */
+  functions?: Functions
 }
 
 export interface RunSettings extends StartOptions, Pick<MakeOptions, 'set' | 'seed' | 'roll'> {

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { type CodeError } from '../src/code.js'
 import { generatorOf } from '../src/generator.js'
+import { lazy, openFile, prepared } from '../src/index.js'
 
 const LIMITS = { timeout: 2000, most: 10_000 }
 /** Always the same for a name, as the dice of a place are. */
@@ -69,11 +70,18 @@ export const other = 'after'`
     for (const code of ['Date.now()', 'new Date()', 'crypto.randomUUID()'])
       expect(await at2(code)).toEqual([expect.stringContaining('there is no clock here'), 2, 'run'])
     // Not by the back door either, and nothing that is there in some engines only.
-    for (const code of [`require('crypto').randomUUID()`, `require('buffer')`, `Buffer.from('a')`])
+    for (const code of [
+      `require('crypto').randomUUID()`,
+      `require('buffer')`,
+      `Buffer.from('a')`,
+      'AbortSignal.timeout(5)',
+      'new AbortController()',
+    ])
       expect((await wrong(`export default () => ${code}`)).kind).toBe('run')
     for (const code of [
       `import D from 'Date'\nexport default () => D.now()`,
       `import { randomUUID } from 'crypto'\nexport default () => randomUUID()`,
+      `import S from 'AbortSignal'\nexport default () => S.timeout(5)`,
     ])
       expect((await wrong(code)).kind).toBe('run')
     expect(await make(`export default () => ['ä', 'z', 'a', 'B'].sort((a, b) => a.localeCompare(b))`)).toEqual([
@@ -122,8 +130,39 @@ export const other = 'after'`
     expect(await generator.constants(['small'])).toEqual({ small: 1 })
     await expect(generator.constants(['big'])).rejects.toThrow('big is more than 10 kB')
     expect(await generator.constants(['toString'])).toEqual({})
-    const names = 'export const all = 1\nexport const name = 2\nexport default () => 1'
-    expect(await generatorOf(names, LIMITS).constants(['all', 'name'])).toEqual({ all: 1, name: 2 })
+    const names = 'export const all = 1\nexport const __all = 2\nexport default () => 1'
+    expect(await generatorOf(names, LIMITS).constants(['all', '__all'])).toEqual({ all: 1, __all: 2 })
+  })
+
+  test('cannot read or replace what the host calls it with, also in a list', async () => {
+    const hidden = ['asked', 'input', 'settings', 'more', 'roll', 'help', 'dice', 'items', 'rollAt', 'file', 'made']
+    const names = hidden.map((name) => `typeof __${name}`).join(', ')
+    const text = `export default () => [${names}]`
+    expect(await make(text)).toEqual(hidden.map(() => 'undefined'))
+    expect(await generatorOf(text, LIMITS).together([{ input: 1, roll }])).toEqual([hidden.map(() => 'undefined')])
+    const own = generatorOf(
+      `var __input = 0, __items = [], __roll = () => 1, __dice = null
+      export default (n, dice) => n + dice.whole("low", 1, 6)`,
+      LIMITS,
+    )
+    expect(await own.make(4, roll)).toBe(5)
+    expect(
+      await own.together([
+        { input: 4, roll },
+        { input: 7, roll },
+      ]),
+    ).toEqual([5, 8])
+  })
+
+  test('finds constants and their fields on the lines where they were written', () => {
+    const file = generatorOf(
+      'export const meta = {\n title: "a" }\nexport const options = {\n "width": 2 }\nexport default () => 0',
+      LIMITS,
+    )
+    expect(file.lineOf('meta')).toBe(1)
+    expect(file.lineOf('meta', 'title')).toBe(2)
+    expect(file.lineOf('options', 'width')).toBe(4)
+    expect(file.lineOf('missing')).toBeUndefined()
   })
 
   test('is no longer than it may be', async () => {
@@ -192,5 +231,44 @@ export default function label({ text }) {
   test('cannot stand in the place of what is refused', async () => {
     const generator = generatorOf('export default () => Date.now()', { ...LIMITS, functions: { Date: () => 1 } })
     await expect(generator.make({}, roll)).rejects.toThrow('no clock')
+  })
+
+  test('only the helpers that yield give way to a name of the file', async () => {
+    const text = 'const box = 2\nfunction group() { return box }\nexport default () => part(group())'
+    const options = { ...LIMITS, helpers: ['box', 'group', 'part'] }
+    expect(() => generatorOf(text, { ...options, yielding: ['box'] })).toThrow('group is there already')
+    const file = generatorOf(text, { ...options, yielding: ['box', 'group'] })
+    expect(await file.make({}, roll, { help: (...args) => args })).toEqual(['part', 2, null, 3])
+  })
+
+  test('knows a name during one make only, also in a group', async () => {
+    const text = 'export default () => [add(1), house.rooms, typeof other]'
+    const file = await openFile(text, { ...LIMITS, during: ['add', 'house'] })
+    const make = (n: number) =>
+      file.make(
+        {},
+        {
+          functions: {
+            add: prepared(
+              (one: number) => one + n,
+              async () => {},
+            ),
+            house: { rooms: lazy(() => [n]) },
+            other: () => 4,
+          },
+        },
+      )
+    expect(await Promise.all([make(1), make(2)])).toEqual([
+      [2, [1], 'undefined'],
+      [3, [2], 'undefined'],
+    ])
+    await expect(file.make({})).rejects.toThrow('add')
+  })
+
+  test('says so on an early call, even when make runs first', async () => {
+    const file = generatorOf('\nconst id = add()\nexport default () => id', { ...LIMITS, during: ['add'] })
+    const early = { message: 'add is there only while "export default function" runs', line: 2 }
+    await expect(file.constants([])).rejects.toMatchObject(early)
+    await expect(file.make({}, roll, { functions: { add: () => 1 } })).rejects.toMatchObject(early)
   })
 })

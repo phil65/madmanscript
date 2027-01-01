@@ -6,7 +6,7 @@
  * has to hurry: when the time for computing is over while something is open, the program is given up and runs again with
  * the answers it had, as soon as there is a new one. And `save()` is plain data, for which no interpreter has to be the same.
  */
-import { CodeError, fail, type Functions, later } from './code.js'
+import { CodeError, fail, type Functions, later, randomName } from './code.js'
 import {
   type Answer,
   answerFor,
@@ -129,13 +129,14 @@ export function startRun(
   { tools = {}, confirm = () => false, on, saved }: StartOptions,
 ): Run {
   const byName = new Map<string, Tool>()
-  const before = ` ${TALK} const tools = ${written(tools, byName)};`
-  const generator = extended(text, options, { before, functions: ['__call', '__show'] })
+  const talk = `talk_${randomName()}`
+  const before = ` const { ask, show, tools } = (({ call: __call, show: __show }) => { ${TALK} return { ask, show, tools: ${written(tools, byName)} } })(${talk});`
+  const generator = extended(text, options, { name: talk, before })
+  const { lineIn } = generator
   const stopped = new AbortController()
   const calls = new Map<string, Call>()
   const done: Call[] = []
   const told = new Set<string>()
-  let lineIn: (stack: unknown) => number | undefined = () => undefined
 
   /** Once each, however often the program runs; and never before the caller has the run in hand. */
   const tell = (key: string, event: RunEvent) => {
@@ -265,7 +266,7 @@ export function startRun(
       tell(`show ${shown}`, event)
       return id
     }
-    return { state, functions: { __call: call, __show: show } satisfies Functions }
+    return { state, functions: { [talk]: { call, show } } satisfies Functions }
   }
 
   async function drive(): Promise<unknown> {
@@ -274,11 +275,8 @@ export function startRun(
     while (true) {
       signal.throwIfAborted()
       const { state, functions } = once()
-      const at = (line: typeof lineIn) => {
-        lineIn = line
-      }
       try {
-        return await generator.make(input, roll, { settings, functions, at, signal, ...(timeout && { timeout }) })
+        return await generator.make(input, roll, { settings, functions, signal, ...(timeout && { timeout }) })
       } catch (error) {
         signal.throwIfAborted()
         const open = [...calls.values()].filter(({ outcome }) => !outcome)

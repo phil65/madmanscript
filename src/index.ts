@@ -20,6 +20,8 @@ export {
   globalsOf,
   type Lazy,
   lazy,
+  type Prepared,
+  prepared,
   type Run,
   type RunOptions,
   type Signal,

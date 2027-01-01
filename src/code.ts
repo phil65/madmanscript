@@ -24,9 +24,20 @@ export interface Lazy {
 }
 export const lazy = (read: () => unknown): Lazy => ({ [LAZY]: read })
 
+const BEFORE = Symbol('before')
+/** The program waits for the host to get ready, even for a call without `await`. */
+export interface Prepared {
+  readonly [BEFORE]: (call: { args: readonly unknown[]; signal: Signal }) => void | Promise<void>
+  readonly call: (...given: never[]) => unknown
+}
+export const prepared = (call: Prepared['call'], before: Prepared[typeof BEFORE]): Prepared => ({
+  call,
+  [BEFORE]: before,
+})
+
 /**
  * What a program may call, by name: functions, and objects of them (`house.add(…)`). A function gets copies of plain data,
- * gives plain data back, and answers at once. What it throws the program can catch; with `fail` it reads as written.
+ * and gives plain data back. An async function gives a promise. What it throws the program can catch; with `fail` it reads as written.
  *
  * Give every parameter a type: without one TypeScript takes it for `never`, and then it goes in anywhere unchecked. What comes
  * is whatever the program wrote, so that is `unknown` unless the function checks it some other way.
@@ -36,6 +47,7 @@ export interface Functions {
     | ((...given: never[]) => unknown)
     | Lazy
     | Later
+    | Prepared
     | Functions
     | string
     | number
@@ -49,17 +61,43 @@ export interface Given {
   data?: Readonly<Record<string, unknown>>
 }
 
-const isLazy = (value: object): value is Lazy => LAZY in value
-const isLater = (value: object): value is Later => LATER in value
+/** The name on the wrapper is data: even a page made small says the same. */
+function called(name: string, call: (...given: never[]) => unknown, before?: () => void) {
+  const run = (given: readonly unknown[]) => {
+    before?.()
+    return call(...(given as never[]))
+  }
+  return Object.defineProperty(run, 'name', { value: name })
+}
 
-/** The same for the interpreter. */
-const globalsFor = (functions: Functions): Runtime.Globals =>
+/** A check on a name goes for all the functions and getters under it. */
+const globalsFor = (functions: Functions, check?: (name: string) => void): Runtime.Globals =>
   Object.fromEntries(
     Object.entries(functions).map(([name, one]) => {
-      if (typeof one === 'function') return [name, Host.fn((given) => one(...(given as never[])))]
+      const before = check && (() => check(name))
+      if (typeof one === 'function') return [name, Host.fn(called(name, one, before))]
       if (typeof one !== 'object' || one === null) return [name, one]
-      if (isLater(one)) return [name, Host.fn((given) => one[LATER](...(given as never[])), { type: 'async' })]
-      return [name, isLazy(one) ? Host.getter(one[LAZY]) : globalsFor(one)]
+      if (LATER in one) return [name, Host.fn(called(name, one[LATER], before), { type: 'async' })]
+      if (LAZY in one) {
+        const read = () => {
+          before?.()
+          return one[LAZY]()
+        }
+        return [name, Host.getter(read)]
+      }
+      if (BEFORE in one) {
+        const fn = Host.fn(called(name, one.call))
+        return [
+          name,
+          Host.observe(fn, {
+            before: ({ args, signal }) => {
+              before?.()
+              return one[BEFORE]({ args, signal })
+            },
+          }),
+        ]
+      }
+      return [name, globalsFor(one, before)]
     }),
   )
 
@@ -76,6 +114,16 @@ export class CodeError extends Error {
     readonly at?: { line: number; column: number },
   ) {
     super(message)
+  }
+}
+
+/** Only a helper with this very name may give way to the file. */
+export class NameTaken extends CodeError {
+  constructor(
+    readonly twice: string,
+    line: number | undefined,
+  ) {
+    super(`${twice} is there already: take another name.`, line, 'run')
   }
 }
 
@@ -117,7 +165,7 @@ export interface Code {
 }
 
 /** Not `randomUUID`: a page that comes neither by https nor from localhost hasn't got that. */
-const randomName = () =>
+export const randomName = () =>
   [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, '0')).join('')
 
 const bytesOf = (value: unknown) => new TextEncoder().encode(JSON.stringify(value) ?? '').length
@@ -141,18 +189,16 @@ export function reader(typescript: boolean): (source: string) => CodeError | und
   }
 }
 
-const read = (source: string) => {
+/** The names a text takes from elsewhere; none when it can't be read. */
+export const globalsOf = (source: string): readonly string[] => {
   const found = deep(() => Runtime.make({ typescript: true }).compile(source))
-  return found.ok ? found.value : undefined
+  return found.ok ? found.value.globals : []
 }
 
-/** The names a text takes from elsewhere; none when it can't be read. */
-export const globalsOf = (source: string): readonly string[] => read(source)?.globals ?? []
-
 /** Every text in what a program is made of: names, texts, the types of its nodes, and what is true of them, such as `async`. */
-export function wordsOf(source: string): ReadonlySet<string> {
+function wordsOf(ast: unknown): ReadonlySet<string> {
   const words = new Set<string>()
-  const open: unknown[] = [read(source)?.ast]
+  const open = [ast]
   while (open.length) {
     for (const [key, value] of Object.entries(open.pop() ?? {})) {
       if (value === true) words.add(key)
@@ -172,8 +218,8 @@ interface Node {
 }
 
 /** The line a constant of the file begins at, or one of its fields where the text has that; none when it can't be found. */
-export function lineOf(source: string, name: string, field?: string): number | undefined {
-  const statements = (read(source)?.ast as Node | undefined)?.body ?? []
+function lineOf(ast: unknown, name: string, field?: string): number | undefined {
+  const statements = (ast as Node).body ?? []
   const all = statements.flatMap((node) => (node.declarations ?? []).map((one) => ({ node, ...one })))
   const found = all.find(({ id }) => id.name === name)
   const at = found?.init?.properties?.find(({ key }) => field !== undefined && (key?.name ?? key?.value) === field)
@@ -184,6 +230,11 @@ const NO_REGEXP = 'there is no RegExp here: write the expression between slashes
 
 /** Reads it; throws a `CodeError` when that can't be done. */
 export function codeOf(source: string, options: CodeOptions): Code {
+  return compiled(source, options)
+}
+
+/** A file also needs the names and lines of the text by itself. */
+export function compiled(source: string, options: CodeOptions) {
   const { timeout, most, foreign = false, typescript = false, after = '' } = options
   // A name that no code can know beforehand: it could put something else in its place.
   const check = `check_${randomName()}`
@@ -219,13 +270,18 @@ export function codeOf(source: string, options: CodeOptions): Code {
   const whole = deep(() => compile(`${before}${source}${after && `\n;${after}`}`))
   if (!whole.ok) {
     // Alone it could be read, so it has a name that is there already.
-    const { line } = errorOf(whole.error, around, 'run')
-    const name = /'(\w+)' has already/.exec(whole.error.message)?.[1] ?? 'RegExp'
-    throw new CodeError(`${name} is there already: take another name.`, line, 'run')
+    const problem = errorOf(whole.error, around, 'run')
+    const name = /'([^']+)' has already/.exec(whole.error.message)?.[1]
+    if (name) throw new NameTaken(name, problem.line)
+    throw problem
   }
-  const code = async ({ functions = {}, data = {} }: Given, options: RunOptions = {}): Promise<Run> => {
+  const code = async (
+    { functions = {}, data = {} }: Given,
+    options: RunOptions = {},
+    checkCall?: (name: string) => void,
+  ): Promise<Run> => {
     const { timeout: milliseconds, signal } = options
-    const run = runtime({ ...data, ...globalsFor(functions) }, milliseconds)
+    const run = runtime({ ...data, ...globalsFor(functions, checkCall) }, milliseconds)
     const result = await run.execute(whole.value, {
       runId: randomName(),
       ...(signal && { signal: signal as AbortSignal }),
@@ -238,7 +294,12 @@ export function codeOf(source: string, options: CodeOptions): Code {
     }
     throw errorOf(result.error, around, result.error.kind === 'TimeoutExceeded' ? 'endless' : 'run', logs)
   }
-  return Object.assign(code, { lineIn: (stack: string) => lineIn(stack, around) })
+  return Object.assign(code, {
+    lineIn: (stack: string) => lineIn(stack, around),
+    lineOf: (name: string, field?: string) => lineOf(read.value.ast, name, field),
+    globals: () => read.value.globals,
+    words: () => wordsOf(read.value.ast),
+  })
 }
 
 interface Around {
