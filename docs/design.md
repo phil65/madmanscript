@@ -120,10 +120,20 @@ seed all the same; a graph can't be a node of another one.
 
 ## Next
 
-1. formmotion and formhouse could switch over, contexter could import from here. Not decided: the owner wants to look at the
-   API first.
-2. Use `packages/mcp-sandbox` with two or three real files for a week. Then types for the editor, and saved tasks.
-3. Host-bound capabilities for secrets (`needs` / connections without exposing keys to programs): [docs/secrets.md](secrets.md).
+On npm and public since 2027-01-01 (0.1.0): the core and `madmanscript/options`. The owner wants a small, focused API of their own over
+psychoscript, used by all their libraries. Graphs, A2UI and `packages/mcp-sandbox` stay trials in the repository.
+
+1. **The file format on one page**, with examples that agentpool-rs (Rust, its own reader) tests against, too. contexter's scripts adapt to
+   it: today they have `@title` comments, `min`/`max` and `tools` as a parameter.
+2. **formmotion**, then **formhouse**, use the package instead of their `src/sandbox`. formhouse's agent programs (see "Tried with") have to
+   change first. If the two don't get clearly smaller, it stops here.
+3. **contexter**: CAD scripts first, for they never wait and always give the same; then `.script.ts`. From there come reading `input`
+   without running the file, and changing a default in the source. Its tools, credits, approvals, tasks and killable processes stay there.
+4. **Waiting, both ways.** contexter saves the interpreter's state: small, but only the same psychoscript goes on with it. We run again with
+   the answers: that outlives an update, but keeps every answer, and allows no clock. The core should offer both; a clock could be
+   recorded like an answer.
+5. psychoscript 0.23. Before that release: `npm trust` for the workflow (npm drops it when it isn't used for 2 days).
+6. Host-bound capabilities for secrets (`needs` / connections without exposing keys to programs): [docs/secrets.md](secrets.md).
 
 ## A file as a small process in MCP
 
