@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
 - `trusted` for a faster start of checked texts, `yielding` for helpers that give way to a file's own names, and `during`
   for functions given to one `make`. `prepared` lets the host finish work before a call.
 - Files can no longer read or replace the names of a run or use `AbortSignal` and `AbortController` as a clock.
