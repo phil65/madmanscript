@@ -284,8 +284,10 @@ export function extended(
     const before = `${first} const ${dice} = ${DICE}(${host}.rolls);${helping(names, host)}${extra?.before ?? ''}`
     try {
       const code = compiled(text, { ...options, foreign: !copy, typescript: true, before, after })
-      if (copy && ['Object', 'String'].some((name) => text.includes(name) && !code.globals().includes(name)))
-        return codeWith(names, false)
+      // Whole words of the code: neither "facadeObject" nor a comment is one. Looking through all of it is the slow part.
+      const isOwn = (name: string) =>
+        new RegExp(`\\b${name}\\b`).test(text) && !code.globals().includes(name) && code.words().has(name)
+      if (copy && ['Object', 'String'].some(isOwn)) return codeWith(names, false)
       return code
     } catch (error) {
       if (!(error instanceof NameTaken)) throw error

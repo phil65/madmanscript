@@ -66,5 +66,8 @@ describe('a text the host vouches for', () => {
       expect(() => generatorOf(text, { ...options, ...names })).toThrow('could take too long')
     const own = 'const Object = {}\nexport default () => Math.sin(1)'
     expect(await generatorOf(own, options).make({}, roll)).toBe(0.841470984808)
+    // Only a name that is the same has a say: with the guard this one would be refused.
+    const like = '// String lights\nconst facadeObject = 1\nexport default () => /^(a+)+$/.test("a")'
+    expect(await generatorOf(like, options).make({}, roll)).toBe(true)
   })
 })
