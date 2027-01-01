@@ -46,6 +46,13 @@ export type Option = About &
   )
 /** What a program has to set, by name. */
 export type Options = Readonly<Record<string, Option>>
+/**
+ * Fields of a host's own that an option may have, such as `axis`. Each says what is wrong with its value, or nothing. It sees
+ * the option and all the others, those that are wrong in themselves left out: for what only one of them may have.
+ */
+export type OptionFields = Readonly<
+  Record<string, (value: unknown, of: { name: string; option: Option; options: Options }) => string | undefined>
+>
 type Setting = number | string | boolean
 export type OptionValues = Record<string, Setting>
 
@@ -181,13 +188,13 @@ function wrongChoices(choices: unknown, least: number): string | undefined {
 
 const isName = (name: unknown) => typeof name === 'string' && /^[a-z]\w*$/i.test(name) && name.length <= LONGEST.name
 
-/** The first thing that is wrong with an option as it is declared. */
-function wrongOption(option: unknown): string | undefined {
+/** The first thing that is wrong with an option as it is declared; `more` are the names of the host's own fields. */
+function wrongOption(option: unknown, more: readonly string[]): string | undefined {
   if (!isRecord(option)) return `must be like ${LIKE}, got ${got(option)}`
   const { type } = option
   const own = typeof type === 'string' && Object.hasOwn(FIELDS, type) ? FIELDS[type]! : undefined
   if (!own) return `type must be "number", "integer", "string" or "boolean", got ${got(type)}`
-  const known = [...ABOUT, ...own]
+  const known = [...ABOUT, ...own, ...more]
   const key = Object.keys(option).find((name) => !known.includes(name))
   if (key !== undefined) {
     const like = Object.hasOwn(MEANT, key) ? MEANT[key]! : key.length <= LONGEST.name ? closest(key, known, 1)[0] : ''
@@ -209,7 +216,10 @@ function wrongOption(option: unknown): string | undefined {
 }
 
 /** What a program exports as `options`, or what is wrong with it: of one option by its name, or of all. */
-export function optionsIn(value: unknown): { options: Options; wrong: { message: string; name?: string }[] } {
+export function optionsIn(
+  value: unknown,
+  fields: OptionFields = {},
+): { options: Options; wrong: { message: string; name?: string }[] } {
   const none = (message: string) => ({ options: {}, wrong: [{ message }] })
   if (value === undefined) return { options: {}, wrong: [] }
   if (!isRecord(value)) return none(`options must be like { floors: ${LIKE} }, got ${got(value)}`)
@@ -218,10 +228,27 @@ export function optionsIn(value: unknown): { options: Options; wrong: { message:
   const names = Object.keys(value)
   if (names.length > MOST_OPTIONS)
     return none(`options has ${names.length}, but at most ${MOST_OPTIONS} are of use: keep those that change most`)
+  const more = Object.keys(fields)
+  const faults = new Map(
+    names.map((name) => [
+      name,
+      isName(name)
+        ? wrongOption(value[name], more)
+        : `an option's name must be a word like floors or roofColor, of up to ${LONGEST.name} letters`,
+    ]),
+  )
+  const options = Object.fromEntries(Object.entries(value).filter(([name]) => !faults.get(name))) as Options
+  /** What the host says about its own fields of an option that is fine otherwise. */
+  const wrongField = (name: string) => {
+    const option = options[name] as Option & Record<string, unknown>
+    for (const field of more) {
+      const message = option[field] === undefined ? undefined : fields[field]!(option[field], { name, option, options })
+      if (message) return message
+    }
+    return undefined
+  }
   const wrong = names.flatMap((name) => {
-    const message = isName(name)
-      ? wrongOption(value[name])
-      : `an option's name must be a word like floors or roofColor, of up to ${LONGEST.name} letters`
+    const message = faults.get(name) ?? wrongField(name)
     return message ? [{ message: `option ${got(name)}: ${message}`, name }] : []
   })
   return { options: wrong.length ? {} : (value as Options), wrong }

@@ -27,6 +27,9 @@ export const lazy = (read: () => unknown): Lazy => ({ [LAZY]: read })
 /**
  * What a program may call, by name: functions, and objects of them (`house.add(…)`). A function gets copies of plain data,
  * gives plain data back, and answers at once. What it throws the program can catch; with `fail` it reads as written.
+ *
+ * Give every parameter a type: without one TypeScript takes it for `never`, and then it goes in anywhere unchecked. What comes
+ * is whatever the program wrote, so that is `unknown` unless the function checks it some other way.
  */
 export interface Functions {
   readonly [name: string]:

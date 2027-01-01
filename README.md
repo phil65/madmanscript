@@ -100,6 +100,7 @@ const file = await openFile(text, options)
 | `functions?` | what the file may call: functions, objects of them, and `lazy(() => …)` for a field worked out when read |
 | `exports?` | names of further constants this kind of file may have; they are in `file.constants`. With `input` or `gives` among them, these are left to you |
 | `kinds?` | what `{ kind: 'house' }` in `input` and `gives` means: `{ house: (value) => faults }`, a list of texts, empty when all is well |
+| `optionFields?` | further fields an option may have, each with its check: [Your own fields](#your-own-fields-of-an-option) |
 | `helpers?`, `refuse?` | functions for one `make` only that know their line; names to refuse, with the reason |
 
 | On the file | |
@@ -112,6 +113,35 @@ const file = await openFile(text, options)
 | `file.make(input, …)` | runs it and gives back the result |
 | `file.together(items, …)` | many in one start, if possible |
 | `file.start(input, …)` | runs it and lets it talk |
+
+**Give the parameters of your `functions` a type**, best `unknown`: `{ measure: (text: unknown) => … }`. Without one TypeScript takes
+them for `never`, which fits everywhere, so a mistake in what you do with them still compiles. What comes is whatever the
+program wrote.
+
+**Most hosts need only `openFile`.** To check a file's constants yourself, or to put your own words to what is wrong, take
+[`generatorOf`](#in-single-steps-generatorof).
+
+### Your own fields of an option
+
+A host can let options say more, for instance which outer measure a number is. Each field comes with a check that gives back what is
+wrong, or nothing. It is called only where the field is set, and sees the option and all the others:
+
+```ts
+const file = await openFile(text, {
+  ...limits,
+  optionFields: {
+    axis: (axis, { name, option, options }) => {
+      if (option.type !== 'number') return 'only a number can have an axis'
+      if (axis !== 'width' && axis !== 'height') return 'axis must be "width" or "height"'
+      const other = Object.keys(options).find((one) => one !== name && (options[one] as { axis?: unknown }).axis === axis)
+      return other && `"${other}" already has axis "${axis}"`
+    },
+  },
+})
+```
+
+Such a field is in `file.options` and `file.schema` as it was written. The type `Option` doesn't know it; for your own code that is
+`type MyOption = Option & { axis?: 'width' | 'height' }`.
 
 ## Making data: `make`
 
@@ -220,9 +250,9 @@ Messages are written for whoever wrote the file, mostly an agent: what is wrong,
 
 | Import | What it is |
 | --- | --- |
-| `generatorOf(text, options)` | reads and runs a file in single steps (`constants`, `make`, `lineOf`), for words of your own |
+| `generatorOf(text, options)` | reads and runs a file [in single steps](#in-single-steps-generatorof) |
 | `codeOf(text, options)` | a bare program without exports and dice, as agents write them for one use. Gives `{ value, logs }` |
-| `optionsIn`, `optionFaults`, `valuesOf`, `schemaOf` | check what a file declares, check and fill in what is set, as a JSON Schema |
+| `optionsIn`, `optionFaults`, `valuesOf`, `schemaOf` | check what a file declares (`optionsIn(value, optionFields)`), check and fill in what is set, as a JSON Schema |
 | `chance(seed, name)` | the number behind the dice |
 | `madmanscript/options` | options and dice alone, without the interpreter: for a page that only shows a form |
 
@@ -230,6 +260,29 @@ Messages are written for whoever wrote the file, mostly an agent: what is wrong,
 const run = codeOf('return house.rooms.map((room) => twice(room))', { timeout: 1000, most: 10_000 })
 await run({ functions: { twice: (n) => n * 2 }, data: { house: { rooms: [1, 2] } } }) // { value: [2, 4], logs: [] }
 ```
+
+### In single steps: `generatorOf`
+
+For a host whose files have constants of their own, or whose dice and messages are its own. Nothing is checked here but that the
+file can be read:
+
+```ts
+import { chance, CodeError, generatorOf } from 'madmanscript'
+
+const text = `export const clip = { seconds: 8 }
+export default function frame(t, dice) { return { x: t * 10, y: dice.whole('y', 0, 100) } }`
+
+const file = generatorOf(text, { timeout: 1000, most: 10_000, functions: { twice: (n: number) => n * 2 } })
+
+const { clip } = await file.constants(['clip']) // those of these names that it has
+if (!((clip as { seconds: number }).seconds > 0))
+  throw new CodeError('clip.seconds must be above 0', file.lineOf('clip', 'seconds'), 'read')
+
+await file.make(0.5, (name) => chance('monday', name)) // the input, and a number from 0 to 1 for each name that is rolled
+```
+
+`make` takes `settings` as a third argument's field, what the function gets as `set`. `file.together` and `file.globals()` are there,
+too. Options that a file declares go through `optionsIn` and `valuesOf`.
 
 ## Limits
 
