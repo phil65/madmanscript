@@ -18,6 +18,7 @@ import { declaresTasksExtension, InMemoryTaskStore, TasksExtension } from '@mode
 import { CodeError, type FileRun, type RunEvent, type SavedRun } from 'madmanscript'
 import { ASKS, type Described, findTools, toolsText } from './describe.js'
 import { type FileTool, fileTool } from './files.js'
+import { Displays } from './images.js'
 import { Kept } from './kept.js'
 import { byLabel } from './policy.js'
 import { give, questionOf, type Reply } from './questions.js'
@@ -81,22 +82,15 @@ const FIND = 'find_tools'
 const LARGEST_STATE = 500_000
 const TASK_MS = 24 * 60 * 60_000
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-
 const failed = (message: string): CallToolResult => ({ content: [{ type: 'text', text: message }], isError: true })
-function resultOf(value: unknown): CallToolResult {
-  const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? 'null')
-  return { content: [{ type: 'text', text }], ...(isRecord(value) && { structuredContent: value }) }
-}
 /** With the line, which whoever wrote the file needs. */
 function errorText(error: unknown): string {
   // Bun gives other errors a line, too: one of ours.
   const line = error instanceof CodeError ? error.line : undefined
   return `${line === undefined ? '' : `line ${line}: `}${error instanceof Error ? error.message : String(error)}`
 }
-const ended = (run: FileRun): Promise<CallToolResult> =>
-  run.result.then(resultOf, (error: unknown) => failed(errorText(error)))
+const ended = (run: FileRun, displays: Displays): Promise<CallToolResult> =>
+  run.result.then((value) => displays.result(value)).catch((error: unknown) => failed(errorText(error)))
 
 const programText = (tools: string) =>
   `Runs a program you write, in a sandbox without network or imports, and gives back what it returns. Use it for work that takes many calls, or to keep large results out of your context. One TypeScript file:
@@ -108,7 +102,9 @@ export default async function (input) {
   return issues.length
 }
 
-ask(message, fields) asks the user; fields are flat (string, number, integer, boolean, enum). show(text) tells how far it is. It may run again from its start with the answers it had: no clock and no Math.random. Always await tools. A call of one marked ${ASKS} waits for a yes and throws without one: gather first what to change, and don't ask() for the same again.
+ask(message, fields) asks the user. Fields are flat (string, number, integer, boolean, enum). show(text) tells how far it is. The program can replay with its earlier answers. There is no clock or Math.random. Always await tools. A call marked ${ASKS} waits for a yes and throws without one. Gather what to change first and avoid asking twice.
+
+One image gives a picture handle. Mixed output gives an ordered list of strings and handles, wrapped in {content, structuredContent} when structured data is present. Use await sheet(pictures) for automatic layout. Optional settings include {labels: ['Left','Right'], large: 1}, columns, crop, gap, title, background, longest and for ('claude', 'claude-older', 'gpt', 'gpt-original', 'gemini'). Large lists may give several sheets. Return [text, picture, text] or show(picture).
 ${tools}`
 
 export async function openSandbox({
@@ -157,6 +153,7 @@ export async function openSandbox({
   /** Throws an error for the caller when what it gave doesn't fit. */
   function begin(
     { tool, given }: Called,
+    displays: Displays,
     yes: ReadonlySet<string>,
     on: (event: RunEvent) => void,
     saved?: SavedRun,
@@ -166,13 +163,17 @@ export async function openSandbox({
     return tool.file.start(input, {
       set,
       tools: upstreamTools,
+      pictures: displays.pictures,
       confirm: (one, asked) => {
         const known = byName.get(one)
         // Only `next_event` isn't in the list: it just waits.
         if (!known || yes.has(one)) return false
         return known.asks ? known.asks(asked) : confirm(known.tool, asked, one)
       },
-      on,
+      on(event) {
+        if (event.type === 'show') displays.show(event.id, event.data)
+        on(event)
+      },
       ...(saved && { saved }),
     })
   }
@@ -182,7 +183,9 @@ export async function openSandbox({
     const call = JSON.stringify([called.tool.name, called.given])
     const state = ctx.mcpReq.requestState<State>()
     if (state && state.call !== call) return failed('these answers belong to another call')
-    const saved = typeof state?.run === 'string' ? kept.take(state.run) : state?.run
+    const previous = typeof state?.run === 'string' ? kept.take(state.run) : { run: state?.run, pictures: undefined }
+    const saved = previous?.run
+    const displays = new Displays(previous?.pictures)
     if (state && !saved)
       return failed('this question was answered already, or is too old: call the tool again from the beginning')
     const token = ctx.mcpReq._meta?.progressToken
@@ -190,6 +193,7 @@ export async function openSandbox({
     const yes = new Set(state?.yes)
     const run = begin(
       called,
+      displays,
       yes,
       (event) => {
         if (event.type !== 'show' || token === undefined) return
@@ -204,7 +208,7 @@ export async function openSandbox({
     const replies = { ...ctx.mcpReq.inputResponses } as Record<string, Reply | undefined>
     while (true) {
       const open = await run.turn()
-      if (!open.length) return ended(run)
+      if (!open.length) return ended(run, displays)
       const faults = new Map<string, ReturnType<typeof give>>()
       let answered = false
       for (const one of open) {
@@ -217,9 +221,9 @@ export async function openSandbox({
       }
       if (answered && !faults.size) continue
       const still = faults.size ? await run.turn() : open
-      const snapshot = await run.save()
-      const told = where === 'here' ? kept.put(snapshot) : snapshot
-      run.stop()
+      const snapshot = await run.save({ stop: true })
+      const pictures = displays.pictures.size ? displays.pictures : undefined
+      const told = where === 'here' || pictures ? kept.put(snapshot, pictures) : snapshot
       const requestState = await codec.mint({ call, run: told, yes: [...yes] }, ctx)
       if (requestState.length > LARGEST_STATE) return failed('it got too much to go on after a question: ask earlier')
       const asked = still.map((one) => [one.id, inputRequired.elicit(questionOf(one, faults.get(one.id)).params)])
@@ -233,7 +237,8 @@ export async function openSandbox({
     const handle = store.handle(task.taskId)
     const follow = async (): Promise<void> => {
       const yes = new Set<string>()
-      const run = begin(called, yes, (event) => {
+      const displays = new Displays()
+      const run = begin(called, displays, yes, (event) => {
         if (event.type === 'show' && typeof event.data === 'string') void handle.status(event.data)
       })
       handle.signal.addEventListener('abort', () => run.stop(), { once: true })
@@ -246,7 +251,7 @@ export async function openSandbox({
         const answers = (await handle.requireInput(Object.fromEntries(questions))) as Record<string, Reply>
         faults = new Map(keyed.map(([id, one]) => [one.id, give(run, one, answers[id] ?? { action: 'cancel' }, yes)]))
       }
-      await handle.complete(await ended(run))
+      await handle.complete(await ended(run, displays))
     }
     void follow().catch((error: unknown) => handle.complete(failed(errorText(error))))
     return task

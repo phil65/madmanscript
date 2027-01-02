@@ -1,7 +1,8 @@
 /** The tools and events of other MCP servers, as what a program finds in `tools`. */
 import type { CallToolResult, Client, Tool as McpTool } from '@modelcontextprotocol/client'
 import type { EventsClientExtension } from '@modelcontextprotocol/client/ext/events'
-import { fail, type Tools } from 'madmanscript'
+import { fail, type Tool, type Tools } from 'madmanscript'
+import { argumentsOf, received } from './images.js'
 import { fits } from './policy.js'
 
 export interface ClientWith {
@@ -30,8 +31,7 @@ const textIn = (content: CallToolResult['content']) =>
   content.flatMap((one) => (one.type === 'text' ? [one.text] : [])).join('\n')
 
 /** What a program wants to have: data if there are any, else the text, and all of it only when it is something else. */
-function valueOf({ structuredContent, content = [] }: CallToolResult): unknown {
-  if (structuredContent !== undefined) return structuredContent
+function valueOf({ content = [] }: CallToolResult): unknown {
   if (!content.length || content.some(({ type }) => type !== 'text')) return content
   const text = textIn(content)
   try {
@@ -78,13 +78,18 @@ export async function upstreamsOf(clients: Readonly<Record<string, Upstream>>): 
     const unknown = ask.find((pattern) => !all.some((tool) => fits(pattern, tool.name)))
     if (unknown !== undefined)
       throw new Error(`ask: ${server} has no tool "${unknown}"; it has ${all.map(({ name }) => name).join(', ')}`)
-    const own: Record<string, (input: never) => unknown> = {}
+    const own: Record<string, Tool> = {}
     for (const tool of all) {
       const always = ask.some((pattern) => fits(pattern, tool.name))
       list.push({ name: `${server}.${tool.name}`, tool, ...(always && { asks: () => true }) })
-      own[tool.name] = async (input: Record<string, unknown> | undefined) => {
-        const result = (await client.callTool({ name: tool.name, arguments: input ?? {} })) as CallToolResult
+      own[tool.name] = async (input: Record<string, unknown> | undefined, { pictures }) => {
+        const result = (await client.callTool({
+          name: tool.name,
+          arguments: argumentsOf(input ?? {}, pictures),
+        })) as CallToolResult
         if (result.isError) throw fail(textIn(result.content) || `${server}.${tool.name} failed`)
+        if (result.structuredContent !== undefined || result.content?.some((block) => block.type === 'image'))
+          return received(result, pictures)
         return valueOf(result)
       }
     }

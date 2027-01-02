@@ -7,14 +7,28 @@
   "bin": {
     "mcp-sandbox": "./src/cli.ts"
   },
+  "files": [
+    "src",
+    "README.md"
+  ],
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./draw": "./src/draw.ts"
+  },
+  "scripts": {
+    "typecheck": "bun check --no-script --project ../../tsconfig.json",
+    "lint": "bun lint --no-script --max-warnings=0 src test",
+    "fmt": "bun fmt --no-script src test examples",
+    "build": "bun build src/index.ts src/draw.ts src/cli.ts --target bun --packages external --outdir dist --splitting",
+    "test:pack": "bun ../../scripts/pack-smoke.ts --sandbox"
   },
   "dependencies": {
+    "@fontsource/open-sans": "^5.3.1",
     "@modelcontextprotocol/client": "^2.6.0",
     "@modelcontextprotocol/server": "^2.6.0",
-    "madmanscript": "workspace:*"
+    "madmanscript": "workspace:*",
+    "sharp": "^0.35.6"
   },
   "engines": {
     "bun": ">=1.5"

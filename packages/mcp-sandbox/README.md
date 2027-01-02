@@ -68,6 +68,50 @@ export default async function clean({ repo }, dice, set) {
 | `await tools.ci.next_event({ name, arguments?, after? })` | the next event of a server that has these. `after`: the event before, to miss none |
 | `tools.files.read({ path, from?, lines? })`, `list({ path?, deep? })`, `write({ path, text, replace? })` | the folder of `--files`, and nothing outside of it, also not by a link |
 
+## Pictures
+
+A tool that returns one image gives the program a handle with `picture`, `width`, `height` and `mimeType`.
+Keep it whole. The bytes stay on the server. They count against the picture store and never against `most`.
+
+```ts
+export default async function () {
+  const shots = []
+  for (let i = 0; i < 8; i++) shots.push(await tools.camera.take({ index: i }))
+  const page = await sheet(shots.slice(1, 7), { title: 'Six views' })
+  return [page, 'I left out the first and last.']
+}
+```
+
+- Several images or a mixture of images and text give a list of handles and strings in order.
+  When the server supplies structured data alongside images the result is `{ content, structuredContent }`.
+  `content` is that list, even for one image. Identical image blocks and copies of their data in structured
+  fields become handles too. Servers should send image blocks. A string of base64 in ordinary prose is text.
+- Pass a handle anywhere in another tool's argument, such as `await tools.camera.inspect({ item: shots[0] })`.
+  Confirmation shows the facts. The receiving tool gets the original `{ type: 'image', data, mimeType }`
+  in that place. Its input schema must accept that object.
+- `await sheet(pictures, options)` gives a new picture or a list of pages with their ranges.
+  See [all options and model limits](../../docs/files.md#pictures). The default works across providers.
+  A client name cannot tell us the model or the detail setting, so only an explicit `for` changes the frame.
+- Return a picture by itself or between texts. Use lists for order. In objects, values appear in field order.
+  `show(['Before', picture, 'After'])` works too. MCP progress and task status can only carry text.
+  The final answer puts the last version of each display containing pictures before the result.
+  Text-only displays remain progress. This also works for tasks.
+- `structuredContent` keeps the original object, or `{ result }` for a list. With displays it is
+  `{ shown, result }`. It holds the handle facts, even if a large original needed a smaller copy for delivery.
+  Handles expire with the run. A new program must get fresh pictures.
+
+For a host using `upstreamsOf` on its own, pass `pictures: new Pictures(draw)` to `file.start`.
+Import `Pictures` from `madmanscript/pictures` and `draw` from `mcp-sandbox/draw`. That entry also exports
+`readImage(bytes)` to get an image for `pictures.add` and `forResult(image)` to fit one image to the default frame.
+The sandbox loads Sharp and Open Sans when it first sees pictures. It accepts PNG, JPEG, WebP and GIF up to
+50 million pixels per input. Drawing uses the first frame. The bundled font covers Latin text. Other scripts
+depend on the installed fonts.
+
+A run holds at most 100 million encoded bytes across 1,000 pictures. An answer can carry up to 75 million image
+bytes before base64 encoding. Other limits of the client and provider still apply. Once a run has pictures, a
+question keeps the run and its bytes on this server even with `state: 'client'`. The bytes count towards the
+shared store limit. If the run expires, is evicted or reaches another process, start it again.
+
 ## What needs a yes
 
 | A tool that | |
@@ -117,7 +161,7 @@ Never the tools of the other servers one by one: they are only there inside of p
 - **`run_program`**, whose description says how to call every tool,
 - **`find_tools`**, only when there are too many for that (more than 20,000 letters): it gives the schemas by words.
 
-Results stay in the sandbox, and only what the program returns gets into the agent's context. What the next program needs can
+Intermediate results stay in the sandbox. The agent sees what the program returns and the pictures it shows. What the next program needs can
 wait in the folder.
 
 ## How a question works
@@ -126,7 +170,7 @@ MCP asks in the middle of a call by ending it: the server gives back its questio
 calls again. A madmanscript run goes on just like that, from the start with all it was told before, so no tool is called
 twice. Clients from before 2026 are asked the old way, by the SDK.
 
-What it was told, such as everything the tools gave back, has to be somewhere in between (`state`):
+For a run without pictures, what it was told has to be somewhere in between (`state`):
 
 | | `here` (the default) | `client` |
 | --- | --- | --- |

@@ -8,6 +8,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { TasksClientExtension } from '@modelcontextprotocol/client/ext/tasks'
 import { createMcpHandler, fromJsonSchema, McpServer } from '@modelcontextprotocol/server'
 import { EventsExtension } from '@modelcontextprotocol/server/ext/events'
+import { planSheet } from 'madmanscript/pictures'
 import { Kept } from '../src/kept.js'
 import { fits } from '../src/policy.js'
 import { folderTools, openSandbox, type SandboxOptions } from '../src/index.js'
@@ -481,11 +482,11 @@ describe('while a question waits', () => {
     const run = (value: string) => ({ version: 0 as const, calls: [{ id: '1', name: 'a', input: null, value }] })
     const kept = new Kept(50, 300)
     const id = kept.put(run('one'))
-    expect(kept.take(id)).toEqual(run('one'))
+    expect(kept.take(id)?.run).toEqual(run('one'))
     expect(kept.take(id)).toBeUndefined()
     const [first, second] = [kept.put(run('x'.repeat(100))), kept.put(run('y'.repeat(200)))]
     expect(kept.take(first)).toBeUndefined()
-    expect(kept.take(second)).toEqual(run('y'.repeat(200)))
+    expect(kept.take(second)?.run).toEqual(run('y'.repeat(200)))
     const old = kept.put(run('old'))
     await Bun.sleep(60)
     expect(kept.take(old)).toBeUndefined()
@@ -509,3 +510,122 @@ test('with --yes nothing asks, also not for replacing a file', async () => {
   expect(await replaced()).toBe('old')
   expect(await replaced('--yes')).toBe('new')
 }, 20_000)
+
+describe('pictures over MCP', () => {
+  let original: string
+  let calls = 0
+  async function camera() {
+    const { default: sharp } = await import('sharp')
+    const bytes = Buffer.alloc(500 * 320 * 3)
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 113 + (i >> 10)) % 256
+    original = await sharp(bytes, { raw: { width: 500, height: 320, channels: 3 } })
+      .png()
+      .toBuffer()
+      .then((buffer) => buffer.toString('base64'))
+    expect(original.length).toBeGreaterThan(3000)
+    calls = 0
+    return connect(() => {
+      const camera = new McpServer({ name: 'camera', version: '1' })
+      const annotations = { readOnlyHint: true }
+      const picture = { type: 'image' as const, mimeType: 'image/png', data: original }
+      camera.registerTool('take', { annotations }, async () => {
+        calls++
+        if (calls === 1) return { content: [picture] }
+        const background = { r: calls * 25, g: 100, b: 80 }
+        const bytes = await sharp({ create: { width: 500, height: 320, channels: 3, background } })
+          .png()
+          .toBuffer()
+        return { content: [{ ...picture, data: bytes.toString('base64') }] }
+      })
+      camera.registerTool('mixed', { annotations }, () => ({
+        content: [{ type: 'text', text: 'a' }, picture, { type: 'text', text: 'b' }],
+        structuredContent: { source: 'camera', copy: picture },
+      }))
+      camera.registerTool(
+        'check',
+        {
+          inputSchema: fromJsonSchema<{ item: typeof picture }>({
+            type: 'object',
+            properties: { item: { type: 'object' } },
+          }),
+        },
+        ({ item }) => ({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(item.type === 'image' && item.mimeType === 'image/png' && item.data === original),
+            },
+          ],
+        }),
+      )
+      return camera
+    })
+  }
+  test('eight photographs become six pictures on one sheet and a sentence', async () => {
+    const { client } = await sandboxWith({ programs: true, clients: { camera: await camera() }, most: 3000 })
+    const code = `export default async () => {
+      const pictures=[]
+      for(let i=0;i<8;i++)pictures.push(await tools.camera.take())
+      return [await sheet(pictures.slice(1,7), {title:'Six <views> & more',columns:3}), 'I left out the first and last.']
+    }`
+    const result = await client.callTool({ name: 'run_program', arguments: { code } })
+    expect(result.isError).toBeFalsy()
+    expect(calls).toBe(8)
+    expect(result.content).toMatchObject([{ type: 'image' }, { type: 'text', text: 'I left out the first and last.' }])
+    const image = result.content[0]!
+    if (image.type !== 'image') throw Error('missing sheet')
+    const { default: sharp } = await import('sharp')
+    const {
+      data,
+      info: { width, height, channels },
+    } = await sharp(Buffer.from(image.data, 'base64')).raw().toBuffer({ resolveWithObject: true })
+    const plan = planSheet(Array(6).fill({ width: 500, height: 320 }), { title: 'Six <views> & more', columns: 3 })[0]!
+    expect([width, height]).toEqual([plan.width, plan.height])
+    // Sample the middle of each cell to check exactly which six photographs arrived.
+    const reds = plan.cells.map((cell) => {
+      const x = cell.x + Math.floor(cell.width / 2)
+      const y = cell.y + Math.floor(cell.height / 2)
+      return data[(y * width + x) * channels]
+    })
+    expect(reds).toEqual([50, 75, 100, 125, 150, 175])
+    expect(result.structuredContent).toMatchObject({
+      result: [{ width, height, mimeType: image.mimeType }, 'I left out the first and last.'],
+    })
+    expect(JSON.stringify(result.structuredContent)).not.toContain('data')
+  }, 15000)
+
+  for (const state of ['here', 'client'] as const)
+    test(`show, ask and send the original after confirmation with state ${state}`, async () => {
+      const asked: string[] = []
+      const { client } = await sandboxWith(
+        { programs: true, clients: { camera: await camera() }, most: 3000, state },
+        ({ message }) => {
+          asked.push(message)
+          return { action: 'accept' }
+        },
+      )
+      const code = `export default async()=>{
+      const photo=await tools.camera.take()
+      const display=show(photo)
+      const mixed=await tools.camera.mixed()
+      display.update(mixed.content)
+      await ask('Continue?')
+      if(!await tools.camera.check({item:photo}))throw Error('wrong bytes')
+      return [mixed.structuredContent.source,mixed.structuredContent.copy,'done']
+    }`
+      const result = await client.callTool({ name: 'run_program', arguments: { code } })
+      expect(result.content).toMatchObject([
+        { text: 'a' },
+        { type: 'image', data: original },
+        { text: 'b' },
+        { text: 'camera' },
+        { type: 'image', data: original },
+        { text: 'done' },
+      ])
+      expect(asked).toHaveLength(2)
+      expect(asked[1]).toContain('picture')
+      expect(asked[1]).not.toContain(original)
+      expect(calls).toBe(1)
+      expect(JSON.stringify(result.structuredContent)).not.toContain(original)
+    }, 15000)
+})
