@@ -1,0 +1,1211 @@
+/// Multi-file graph planning, port compatibility (`fits`), LRU result caching (`MemoryStore`),
+/// and topological execution (`open_graph`, `Graph.run`) matching `plan.ts`, `fits.ts`, `store.ts`,
+/// `flow.ts`, and `graph.ts`.
+namespace madmanscript
+
+// ---------------------------------------------------------------------------
+// Plan types (`src/plan.ts`)
+// ---------------------------------------------------------------------------
+
+/// A node input binding: either a literal JSON value or a reference `{ from: "node.port" }`.
+pub enum NodeInput {
+    Literal { value: std.json.Value },
+    From { from: str },
+}
+
+/// One node in a `GraphPlan`.
+pub struct GraphNode {
+    pub file: str
+    pub set: std.BTreeMap<str, std.json.Value>
+    pub input: std.BTreeMap<str, NodeInput>
+    pub each: Option<str>
+    pub by: Option<str>
+}
+
+/// Creates a minimal `GraphNode` referencing `file`.
+pub fn GraphNode.new(file: str) -> GraphNode {
+    GraphNode {
+        file: file.clone(),
+        set: std.BTreeMap.new<str, std.json.Value>(),
+        input: std.BTreeMap.new<str, NodeInput>(),
+        each: .None,
+        by: .None,
+    }
+}
+
+/// A declarative graph connecting multiple madmanscript files.
+pub struct GraphPlan {
+    pub input: Option<Ports>
+    pub nodes: std.BTreeMap<str, GraphNode>
+    pub gives: std.BTreeMap<str, str>
+}
+
+/// Splits `"node.port"` into `(node, port)` (or `(from, "")` if no dot).
+pub fn parts_of(from: str) -> (str, str) {
+    let dot_opt: Option<u64> = try from.find(".")
+    match dot_opt {
+        .Some(dot) => (from[0u64..dot].clone(), from[(dot + 1u64)..from.len()].clone()),
+        .None => (from.clone(), ""),
+    }
+}
+
+/// Returns the distinct node names referenced by `node.input`.
+pub fn needs_of(node: GraphNode) -> Vec<str> {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let out: Vec<str> = []
+    let entries: Vec<(str, NodeInput)> = node.input.entries_cloned()
+    for i in 0..entries.len() {
+        if entries[i].1 is NodeInput.From { from } {
+            let pair: (str, str) = parts_of(from)
+            if !seen.contains(pair.0) {
+                let _ = seen.insert(pair.0.clone())
+                out.push(pair.0)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Port compatibility (`src/fits.ts`)
+// ---------------------------------------------------------------------------
+
+/// Result level of static port schema compatibility checking.
+@derive(Copy, std.Eq)
+pub enum FitKind {
+    Yes,
+    Maybe,
+    No,
+}
+
+/// Static compatibility verdict between a producer port and a consumer port.
+pub struct Fit {
+    pub fits: FitKind
+    pub why: Option<str>
+}
+
+/// Checks whether values produced by `from` fit values required by `to`.
+pub fn fits(from: Port, to: Port) -> Fit {
+    fitting(from, to, "")
+}
+
+priv fn fit_yes() -> Fit {
+    Fit { fits: FitKind.Yes, why: .None }
+}
+
+priv fn worst_fit(all: Vec<Fit>) -> Fit {
+    for i in 0..all.len() {
+        if all[i].fits == FitKind.No {
+            return all[i].clone()
+        }
+    }
+    for i in 0..all.len() {
+        if all[i].fits == FitKind.Maybe {
+            return all[i].clone()
+        }
+    }
+    fit_yes()
+}
+
+priv fn port_type_label(p: Port) -> str {
+    match p.kind {
+        PortKind.Custom { kind } => kind.clone(),
+        PortKind.Object { .. } => "object",
+        PortKind.Array { .. } => "array",
+        PortKind.Leaf { field } => match field {
+            FieldKind.Str { .. } | FieldKind.StrEnum { .. } => "string",
+            FieldKind.Number { .. } => "number",
+            FieldKind.Integer { .. } => "integer",
+            FieldKind.Bool { .. } => "boolean",
+            FieldKind.StrArray { .. } => "array",
+        },
+    }
+}
+
+priv fn format_span(lo: Option<f64>, hi: Option<f64>) -> str {
+    match (lo, hi) {
+        (.None, .None) => "of any size",
+        (.Some(a), .None) => "from ${format_f64_clean(a)} up",
+        (.None, .Some(b)) => "to ${format_f64_clean(b)}",
+        (.Some(a), .Some(b)) => "from ${format_f64_clean(a)} to ${format_f64_clean(b)}",
+    }
+}
+
+priv fn within_range(from_lo: Option<f64>, from_hi: Option<f64>, to_lo: Option<f64>, to_hi: Option<f64>, what: str, path: str) -> Fit {
+    let f0: f64 = from_lo ?? std.f64.NEG_INFINITY
+    let f1: f64 = from_hi ?? std.f64.INFINITY
+    let t0: f64 = to_lo ?? std.f64.NEG_INFINITY
+    let t1: f64 = to_hi ?? std.f64.INFINITY
+    if f0 >= t0 && f1 <= t1 {
+        return fit_yes()
+    }
+    let kind: FitKind = if f0 > t1 || f1 < t0 { FitKind.No } else { FitKind.Maybe }
+    Fit {
+        fits: kind,
+        why: .Some("${path}${what} ${format_span(from_lo, from_hi)}, but ${format_span(to_lo, to_hi)} is taken"),
+    }
+}
+
+priv fn fitting(from: Port, to: Port, path: str) -> Fit {
+    let missing: bool = from.optional && from.default_json().is_none() && !to.optional && to.default_json().is_none()
+    let missing_fit: Fit = if missing {
+        Fit { fits: FitKind.Maybe, why: .Some("${path}it may be missing, but it is needed") }
+    } else {
+        fit_yes()
+    }
+    worst_fit([missing_fit, value_fits(from, to, path)])
+}
+
+priv fn value_fits(from: Port, to: Port, path: str) -> Fit {
+    let is_label: str = port_type_label(from)
+    let wants_label: str = port_type_label(to)
+    let other_msg: str = "${path}it is ${std.json.encode(is_label)}, but ${std.json.encode(wants_label)} is taken"
+
+    let from_custom: bool = from.kind is PortKind.Custom
+    let to_custom: bool = to.kind is PortKind.Custom
+    if from_custom || to_custom {
+        if from_custom == to_custom && is_label == wants_label {
+            return fit_yes()
+        }
+        return Fit { fits: FitKind.No, why: .Some(move other_msg) }
+    }
+
+    match (from.kind, to.kind) {
+        (PortKind.Object { properties: fprops, .. }, PortKind.Object { properties: tprops, .. }) => {
+            let checks: Vec<Fit> = []
+            for i in 0..tprops.entries.len() {
+                let name: str = tprops.entries[i].0.clone()
+                let tport: Port = tprops.entries[i].1.clone()
+                match fprops.get(name) {
+                    .Some(own) => checks.push(fitting(own, tport, "${path}${name}: ")),
+                    .None => {
+                        if tport.optional || tport.default_json().is_some() {
+                            checks.push(fit_yes())
+                        } else {
+                            checks.push(Fit {
+                                fits: FitKind.No,
+                                why: .Some("${path}it has no ${name}, only ${quoted(fprops.names())}"),
+                            })
+                        }
+                    }
+                }
+            }
+            worst_fit(checks)
+        }
+        (PortKind.Array { items: fitems, .. }, PortKind.Array { items: titems, .. }) => {
+            fitting(fitems.get(), titems.get(), "${path}each: ")
+        }
+        (PortKind.Leaf { field: ffield }, PortKind.Leaf { field: tfield }) => {
+            leaf_fits(ffield, tfield, is_label, wants_label, path, other_msg)
+        }
+        _ => {
+            if is_label == wants_label { fit_yes() } else { Fit { fits: FitKind.No, why: .Some(move other_msg) } }
+        }
+    }
+}
+
+priv fn leaf_fits(from: FieldKind, to: FieldKind, is_label: str, wants_label: str, path: str, other_msg: str) -> Fit {
+    // String <-> String
+    let from_is_str: bool = (from is FieldKind.Str) || (from is FieldKind.StrEnum)
+    let to_is_str: bool = (to is FieldKind.Str) || (to is FieldKind.StrEnum)
+    if from_is_str && to_is_str {
+        return text_fits(from, to, path)
+    }
+    // Number/Integer <-> Number/Integer
+    let from_num: Option<(Option<f64>, Option<f64>, bool)> = num_bounds(from)
+    let to_num: Option<(Option<f64>, Option<f64>, bool)> = num_bounds(to)
+    if from_num is .Some(fn_b) && to_num is .Some(tn_b) {
+        let inside: Fit = within_range(fn_b.0, fn_b.1, tn_b.0, tn_b.1, "numbers", path)
+        let broken: Fit = if !fn_b.2 && tn_b.2 {
+            Fit { fits: FitKind.Maybe, why: .Some("${path}not every number is a whole one") }
+        } else {
+            fit_yes()
+        }
+        return worst_fit([inside, broken])
+    }
+    if is_label == wants_label { fit_yes() } else { Fit { fits: FitKind.No, why: .Some(other_msg.clone()) } }
+}
+
+priv fn num_bounds(k: FieldKind) -> Option<(Option<f64>, Option<f64>, bool)> {
+    match k {
+        FieldKind.Number { minimum, maximum, .. } => .Some((minimum, maximum, false)),
+        FieldKind.Integer { minimum, maximum, .. } => {
+            let lo: Option<f64> = match minimum { .Some(v) => .Some(v.to_f64()), .None => .None }
+            let hi: Option<f64> = match maximum { .Some(v) => .Some(v.to_f64()), .None => .None }
+            .Some((lo, hi, true))
+        }
+        _ => .None,
+    }
+}
+
+priv fn text_fits(from: FieldKind, to: FieldKind, path: str) -> Fit {
+    let from_enum: Option<Vec<str>> = match from { FieldKind.StrEnum { choices, .. } => .Some(choices.clone()), _ => .None }
+    let to_enum: Option<Vec<str>> = match to { FieldKind.StrEnum { choices, .. } => .Some(choices.clone()), _ => .None }
+    if from_enum is .Some(texts) {
+        let odd: Vec<str> = []
+        for i in 0..texts.len() {
+            if must_be_kind(to, json_str(texts[i])).is_some() {
+                odd.push(texts[i].clone())
+            }
+        }
+        if odd.len() == texts.len() {
+            return Fit { fits: FitKind.No, why: .Some("${path}none of ${quoted(texts)} is taken") }
+        }
+        if odd.len() == 0u64 {
+            return fit_yes()
+        }
+        return Fit { fits: FitKind.Maybe, why: .Some("${path}${quoted(odd)} isn't taken") }
+    }
+    if to_enum is .Some(texts) {
+        let odd: Vec<str> = []
+        for i in 0..texts.len() {
+            if must_be_kind(from, json_str(texts[i])).is_some() {
+                odd.push(texts[i].clone())
+            }
+        }
+        if odd.len() == texts.len() {
+            return Fit { fits: FitKind.No, why: .Some("${path}none of ${quoted(texts)} is ever given") }
+        }
+        return Fit { fits: FitKind.Maybe, why: .Some("${path}only ${quoted(texts)} is taken") }
+    }
+    // Both are plain FieldKind.Str
+    match (from, to) {
+        (FieldKind.Str { min_length: fmin, max_length: fmax, format: ffmt, .. }, FieldKind.Str { min_length: tmin, max_length: tmax, format: tfmt, .. }) => {
+            let fl: Option<f64> = .Some((fmin ?? 0u64).to_f64())
+            let fh: Option<f64> = match fmax { .Some(v) => .Some(v.to_f64()), .None => .None }
+            let tl: Option<f64> = .Some((tmin ?? 0u64).to_f64())
+            let th: Option<f64> = match tmax { .Some(v) => .Some(v.to_f64()), .None => .None }
+            let len_fit: Fit = within_range(fl, fh, tl, th, "lengths", path)
+            let fmt_fit: Fit = match tfmt {
+                .None => fit_yes(),
+                .Some(tf) if ffmt == .Some(tf) => fit_yes(),
+                .Some(tf) => Fit { fits: FitKind.Maybe, why: .Some("${path}not every text is a valid ${tf.as_str()}") },
+            }
+            worst_fit([len_fit, fmt_fit])
+        }
+        _ => fit_yes(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Store (`src/store.ts`)
+// ---------------------------------------------------------------------------
+
+/// SHA-256 hex digest of `text`, used for deterministic graph cache keys.
+pub fn hash_of(text: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(text)
+    std.enc.hex_32(digest)
+}
+
+/// Bounded in-memory LRU cache of serialized graph node results.
+pub struct MemoryStore {
+    priv max_bytes: u64
+    priv held: u64
+    priv entries: std.BTreeMap<str, str>
+    priv order: Vec<str>
+}
+
+/// Creates a `MemoryStore` bounded to `max_bytes` total key + value bytes (default 50_000_000).
+pub fn MemoryStore.new(max_bytes: u64) -> MemoryStore {
+    MemoryStore {
+        max_bytes: max_bytes,
+        held: 0u64,
+        entries: std.BTreeMap.new<str, str>(),
+        order: [],
+    }
+}
+
+/// Looks up `key`, promoting it to most-recently-used on hit.
+pub fn MemoryStore.get(mut store: MemoryStore, key: str) -> Option<str> {
+    let found: str = store.entries.get_cloned(key)?
+    touch_lru_key(mut store.order, key)
+    .Some(move found)
+}
+
+/// Inserts `(key, value)` and evicts least-recently-used entries when total bytes exceed `max_bytes`.
+pub fn MemoryStore.set(mut store: MemoryStore, key: str, value: str) {
+    drop_lru_key(mut store, key)
+    store.entries.insert(key.clone(), value.clone())
+    store.order.push(key.clone())
+    store.held += key.len() + value.len()
+    while store.held > store.max_bytes && store.order.len() > 0u64 {
+        let oldest: str = store.order[0u64].clone()
+        drop_lru_key(mut store, oldest)
+    }
+}
+
+priv fn touch_lru_key(mut order: Vec<str>, key: str) {
+    let next: Vec<str> = Vec.with_capacity<str>(order.len())
+    for i in 0..order.len() {
+        if order[i] != key {
+            next.push(order[i].clone())
+        }
+    }
+    next.push(key.clone())
+    order = move next
+}
+
+priv fn drop_lru_key(mut store: MemoryStore, key: str) {
+    if store.entries.remove(key) is .Some(old_val) {
+        let cost: u64 = key.len() + old_val.len()
+        store.held = if store.held > cost { store.held - cost } else { 0u64 }
+        let next: Vec<str> = Vec.with_capacity<str>(store.order.len())
+        for i in 0..store.order.len() {
+            if store.order[i] != key {
+                next.push(store.order[i].clone())
+            }
+        }
+        store.order = move next
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graph validation & execution (`src/graph.ts` + `src/flow.ts`)
+// ---------------------------------------------------------------------------
+
+/// A single fault found when checking or running a `Graph`.
+pub struct GraphFault {
+    pub node: Option<str>
+    pub input: Option<str>
+    pub item: Option<u64>
+    pub line: Option<u32>
+    pub message: str
+}
+
+/// Per-node execution counters in a `GraphReport`.
+@derive(Copy, std.Eq)
+pub struct NodeReport {
+    pub ran: u64
+    pub kept: u64
+    pub starts: u64
+}
+
+/// Execution summary across all needed nodes.
+pub struct GraphReport {
+    pub nodes: std.BTreeMap<str, NodeReport>
+}
+
+/// Result of a successful `Graph.run`.
+pub struct GraphResult {
+    pub value: std.BTreeMap<str, std.json.Value>
+    pub report: GraphReport
+}
+
+/// Error raised when a graph plan is invalid or one or more nodes fail during execution.
+pub struct GraphError {
+    pub message: str
+    pub faults: Vec<GraphFault>
+    pub partial: Option<GraphResult>
+}
+
+/// Options for opening a `Graph`.
+pub struct GraphOptions {
+    pub files: std.BTreeMap<str, str>
+    pub timeout_ms: u64
+    pub max_steps: Option<u64>
+    pub most: u64
+    pub host_fns: Vec<str>
+    pub refuse: std.BTreeMap<str, str>
+}
+
+/// Creates default `GraphOptions`.
+pub fn GraphOptions.new(files: std.BTreeMap<str, str>, timeout_ms: u64, most: u64) -> GraphOptions {
+    GraphOptions {
+        files: files.clone(),
+        timeout_ms: timeout_ms,
+        max_steps: .None,
+        most: most,
+        host_fns: [],
+        refuse: std.BTreeMap.new<str, str>(),
+    }
+}
+
+/// Options for executing a `Graph.run`.
+pub struct GraphRunOptions {
+    pub seed: str
+    pub want: Option<Vec<str>>
+    pub version: str
+}
+
+/// Creates default `GraphRunOptions` (seed `"0"`, all outputs wanted, empty version).
+pub fn GraphRunOptions.default() -> GraphRunOptions {
+    GraphRunOptions {
+        seed: "0",
+        want: .None,
+        version: "",
+    }
+}
+
+/// A validated multi-file graph ready to execute in topological order.
+pub struct Graph {
+    pub input: Ports
+    pub gives: std.BTreeMap<str, Port>
+    pub order: Vec<str>
+    pub maybe: Vec<str>
+    priv plan: GraphPlan
+    priv files: std.BTreeMap<str, str>
+    priv opened: std.BTreeMap<str, OpenFile>
+    priv most: u64
+    priv refuse: std.BTreeMap<str, str>
+}
+
+/// Opens all files referenced by `plan`, validates every connection and port schema,
+/// checks for cycles, and computes topological execution order.
+pub fn open_graph(plan: GraphPlan, options: GraphOptions) -> Graph needs { Host, Kinds } fails { GraphError } {
+    let inputs: Ports = plan.input.clone() ?? Ports.empty()
+    let faults: Vec<GraphFault> = []
+    let maybe: Vec<str> = []
+
+    // Open each referenced file once
+    let opened: std.BTreeMap<str, OpenFile> = std.BTreeMap.new<str, OpenFile>()
+    let node_entries: Vec<(str, GraphNode)> = plan.nodes.entries_cloned()
+    let seen_files: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0..node_entries.len() {
+        let fname: str = node_entries[i].1.file.clone()
+        if seen_files.contains(fname) { continue }
+        let _ = seen_files.insert(fname.clone())
+        if options.files.get_cloned(fname) is .Some(src) {
+            let fopts: FileOptions = FileOptions.new(options.timeout_ms, options.most)
+            fopts.generator.max_steps = options.max_steps
+            fopts.generator.host_fns = options.host_fns.clone()
+            fopts.generator.refuse = options.refuse.clone()
+            try {
+                let of: OpenFile = open_file(src, fopts)?
+                opened.insert(move fname, move of)
+            } catch {
+                OptionsError { message, line, .. } => {
+                    let place: str = match line { .Some(l) => ", line ${l}", .None => "" }
+                    faults.push(GraphFault { node: .None, input: .None, item: .None, line: line, message: "${fname}${place}: ${message}" })
+                }
+                CodeError { message, line, .. } => {
+                    let place: str = match line { .Some(l) => ", line ${l}", .None => "" }
+                    faults.push(GraphFault { node: .None, input: .None, item: .None, line: line, message: "${fname}${place}: ${message}" })
+                }
+            }
+        }
+    }
+
+    let node_names: Vec<str> = plan.nodes.keys_cloned()
+    let file_names: Vec<str> = options.files.keys_cloned()
+
+    for i in 0..node_entries.len() {
+        let name: str = node_entries[i].0.clone()
+        let node: GraphNode = node_entries[i].1.clone()
+        if !is_identifier(name, 40u64) || name == "input" {
+            faults.push(GraphFault { node: .Some(name.clone()), input: .None, item: .None, line: .None, message: "${name}: a node needs a word as its name, and not \"input\"" })
+        }
+        if !options.files.contains(node.file) {
+            faults.push(GraphFault { node: .Some(name.clone()), input: .None, item: .None, line: .None, message: "${name}: ${graph_unknown("file", node.file, file_names)}" })
+        }
+        let file: OpenFile = match opened.get_cloned(node.file) {
+            .Some(f) => f,
+            .None => continue,
+        }
+        // Reject talking globals in graph files
+        let talking: Vec<str> = ["ask", "show", "tools"]
+        for ti in 0..talking.len() {
+            if vec_contains_str(file.globals, talking[ti]) {
+                faults.push(GraphFault {
+                    node: .Some(name.clone()),
+                    input: .None,
+                    item: .None,
+                    line: .None,
+                    message: "${name}: ${node.file} uses ${talking[ti]}, but in a graph a file only makes something: give it that as input",
+                })
+                break
+            }
+        }
+        if file.gives.is_none() {
+            faults.push(GraphFault {
+                node: .Some(name.clone()),
+                input: .None,
+                item: .None,
+                line: .None,
+                message: "${name}: ${node.file} doesn't say what it gives: export const gives = { width: { type: 'number' } }",
+            })
+        }
+        let opt_faults: Vec<OptionFault> = check_options(file.options, node.set)
+        for fi in 0..opt_faults.len() {
+            faults.push(GraphFault {
+                node: .Some(name.clone()),
+                input: .None,
+                item: .None,
+                line: .None,
+                message: "${name}: ${node.file} ${opt_faults[fi].message}",
+            })
+        }
+
+        let takes: Ports = file.input.clone() ?? Ports.empty()
+        if node.each is .Some(ea) && !node.input.contains(ea) {
+            faults.push(GraphFault {
+                node: .Some(name.clone()),
+                input: .None,
+                item: .None,
+                line: .None,
+                message: "${name}: each must be the name of an input that is given a list, got ${std.json.encode(ea)}",
+            })
+        }
+        if node.by.is_some() && node.each.is_none() {
+            faults.push(GraphFault {
+                node: .Some(name.clone()),
+                input: .None,
+                item: .None,
+                line: .None,
+                message: "${name}: by is only for a node with each",
+            })
+        }
+
+        let given_entries: Vec<(str, NodeInput)> = node.input.entries_cloned()
+        for gi in 0..given_entries.len() {
+            let port_name: str = given_entries[gi].0.clone()
+            let binding: NodeInput = given_entries[gi].1.clone()
+            let own: Port = match takes.get(port_name) {
+                .Some(p) => p,
+                .None => {
+                    faults.push(GraphFault {
+                        node: .Some(name.clone()),
+                        input: .Some(port_name.clone()),
+                        item: .None,
+                        line: .None,
+                        message: "${name}.${port_name}: ${node.file} takes no such input; ${graph_unknown("input", port_name, takes.names())}",
+                    })
+                    continue
+                }
+            }
+            let is_each: bool = node.each == .Some(port_name.clone())
+            let wants: Port = if is_each {
+                Port { title: .None, description: .None, optional: false, kind: PortKind.Array { items: Box.new(own), default: .None } }
+            } else {
+                own
+            }
+            match binding {
+                NodeInput.Literal { value } => {
+                    let single: Ports = Ports { entries: [(port_name.clone(), wants)] }
+                    let chk: CheckedPorts = check_ports(single, json_object([(port_name.clone(), move value)]), false)
+                    for ci in 0..chk.faults.len() {
+                        faults.push(GraphFault {
+                            node: .Some(name.clone()),
+                            input: .Some(port_name.clone()),
+                            item: .None,
+                            line: .None,
+                            message: "${name}.${port_name}: ${chk.faults[ci].message}",
+                        })
+                    }
+                }
+                NodeInput.From { from } => {
+                    match resolve_port_at(from, inputs, plan, opened, node_names) {
+                        PortLookup.Unresolved => {}
+                        PortLookup.Err { message } => {
+                            faults.push(GraphFault {
+                                node: .Some(name.clone()),
+                                input: .Some(port_name.clone()),
+                                item: .None,
+                                line: .None,
+                                message: "${name}.${port_name}: ${message}",
+                            })
+                        }
+                        PortLookup.Found { port: from_port } => {
+                            let f: Fit = fits(from_port, wants)
+                            if f.fits == FitKind.No {
+                                let why: str = f.why ?? ""
+                                faults.push(GraphFault {
+                                    node: .Some(name.clone()),
+                                    input: .Some(port_name.clone()),
+                                    item: .None,
+                                    line: .None,
+                                    message: "${name}.${port_name}: ${from} doesn't fit: ${why}",
+                                })
+                            } else if f.fits == FitKind.Maybe {
+                                let why: str = f.why ?? ""
+                                maybe.push("${name}.${port_name} from ${from}: ${why}")
+                            }
+                            if is_each {
+                                if node.by is .Some(by_field) {
+                                    if from_port.kind is PortKind.Array { items, .. } {
+                                        let item_port: Port = items.get()
+                                        let by_ok: bool = match item_port.kind {
+                                            PortKind.Object { properties, .. } => match properties.get(by_field) {
+                                                .Some(bp) => match bp.kind {
+                                                    PortKind.Leaf { field } => (field is FieldKind.Str) || (field is FieldKind.StrEnum) || (field is FieldKind.Number) || (field is FieldKind.Integer),
+                                                    _ => false,
+                                                },
+                                                .None => false,
+                                            },
+                                            PortKind.Custom { .. } => true,
+                                            _ => false,
+                                        }
+                                        if !by_ok {
+                                            faults.push(GraphFault {
+                                                node: .Some(name.clone()),
+                                                input: .Some(port_name.clone()),
+                                                item: .None,
+                                                line: .None,
+                                                message: "${name}.${port_name}: by must be a field of each item with a text or a number, got ${std.json.encode(by_field)}",
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check missing required inputs
+        for ti in 0..takes.entries.len() {
+            let pname: str = takes.entries[ti].0.clone()
+            let pspec: Port = takes.entries[ti].1.clone()
+            if !node.input.contains(pname) && !pspec.optional && pspec.default_json().is_none() {
+                faults.push(GraphFault {
+                    node: .Some(name.clone()),
+                    input: .Some(pname.clone()),
+                    item: .None,
+                    line: .None,
+                    message: "${name}.${pname}: nothing is given: write a value, or { from: 'node.port' }",
+                })
+            }
+        }
+    }
+
+    // Check graph `gives`
+    let gives_ports: std.BTreeMap<str, Port> = std.BTreeMap.new<str, Port>()
+    let gives_entries: Vec<(str, str)> = plan.gives.entries_cloned()
+    for i in 0..gives_entries.len() {
+        let gname: str = gives_entries[i].0.clone()
+        let gfrom: str = gives_entries[i].1.clone()
+        match resolve_port_at(gfrom, inputs, plan, opened, node_names) {
+            PortLookup.Found { port } => gives_ports.insert(move gname, move port),
+            PortLookup.Err { message } => faults.push(GraphFault {
+                node: .None,
+                input: .None,
+                item: .None,
+                line: .None,
+                message: "gives.${gname}: ${message}",
+            }),
+            PortLookup.Unresolved => {}
+        }
+    }
+
+    // Topological sort and cycle detection
+    let topo: (Vec<str>, Option<Vec<str>>) = topo_sort_nodes(plan.nodes)
+    if topo.1 is .Some(circle) {
+        faults.push(GraphFault {
+            node: .None,
+            input: .None,
+            item: .None,
+            line: .None,
+            message: "goes in a circle: ${std.text.join(circle, " needs ")}",
+        })
+    }
+
+    if faults.len() > 0u64 {
+        fail build_graph_error(move faults, .None)
+    }
+
+    Graph {
+        input: move inputs,
+        gives: move gives_ports,
+        order: topo.0,
+        maybe: move maybe,
+        plan: plan.clone(),
+        files: options.files.clone(),
+        opened: move opened,
+        most: options.most,
+        refuse: options.refuse.clone(),
+    }
+}
+
+/// Runs the graph in topological order, computing only needed nodes and reusing cached results in `store`.
+pub fn Graph.run(
+    g: Graph,
+    input_val: std.json.Value,
+    options: GraphRunOptions,
+    mut store: Option<MemoryStore>,
+) -> GraphResult needs { Host, Kinds } fails { GraphError } {
+    let eff_in: std.json.Value = if input_val.is_null() { json_object([]) } else { input_val.clone() }
+    let chk_in: CheckedPorts = check_ports(g.input, eff_in, false)
+    let want: Vec<str> = match options.want {
+        .Some(w) => w.clone(),
+        .None => g.plan.gives.keys_cloned(),
+    }
+    let init_faults: Vec<GraphFault> = []
+    for i in 0..chk_in.faults.len() {
+        init_faults.push(GraphFault {
+            node: .None,
+            input: .None,
+            item: .None,
+            line: .None,
+            message: "the input of the graph: ${chk_in.faults[i].message}",
+        })
+    }
+    for i in 0..want.len() {
+        if !g.plan.gives.contains(want[i]) {
+            init_faults.push(GraphFault {
+                node: .None,
+                input: .None,
+                item: .None,
+                line: .None,
+                message: "the graph doesn't give ${std.json.encode(want[i])}",
+            })
+        }
+    }
+    if init_faults.len() > 0u64 {
+        fail build_graph_error(move init_faults, .None)
+    }
+
+    // Determine the exact set of nodes needed for `want`
+    let needed: std.BTreeSet<str> = collect_needed_nodes(g.plan, want)
+
+    let faults: Vec<GraphFault> = []
+    let node_reports: std.BTreeMap<str, NodeReport> = std.BTreeMap.new<str, NodeReport>()
+    let outputs: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+
+    // Execute needed nodes in topological order
+    for oi in 0..g.order.len() {
+        let name: str = g.order[oi].clone()
+        if !needed.contains(name) {
+            continue
+        }
+        let node: GraphNode = match g.plan.nodes.get_cloned(name) {
+            .Some(n) => n,
+            .None => continue,
+        }
+        let rep: NodeReport = NodeReport { ran: 0u64, kept: 0u64, starts: 0u64 }
+
+        // Resolve node inputs
+        let given_map: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+        let missing_dep: bool = false
+        let in_entries: Vec<(str, NodeInput)> = node.input.entries_cloned()
+        for ii in 0..in_entries.len() {
+            let port_name: str = in_entries[ii].0.clone()
+            match in_entries[ii].1.clone() {
+                NodeInput.Literal { value } => given_map.insert(move port_name, move value),
+                NodeInput.From { from } => {
+                    let pair: (str, str) = parts_of(from)
+                    if pair.0 == "input" {
+                        let v: std.json.Value = json_get_opt(chk_in.value, pair.1) ?? json_null()
+                        given_map.insert(move port_name, move v)
+                    } else if outputs.get_cloned(pair.0) is .Some(node_out) {
+                        let v: std.json.Value = json_get_opt(node_out, pair.1) ?? json_null()
+                        given_map.insert(move port_name, move v)
+                    } else {
+                        missing_dep = true
+                        break
+                    }
+                }
+            }
+        }
+        if missing_dep {
+            node_reports.insert(move name, rep)
+            continue
+        }
+
+        let file: OpenFile = match g.opened.get_cloned(node.file) {
+            .Some(f) => f,
+            .None => continue,
+        }
+        let file_text: str = g.files.get_cloned(node.file) ?? ""
+        let resolved_set: std.BTreeMap<str, std.json.Value> = read_options(file.options, node.set) catch {
+            OptionsError { message, .. } => {
+                faults.push(GraphFault { node: .Some(name.clone()), input: .None, item: .None, line: .None, message: "${name}: ${message}" })
+                node_reports.insert(move name, rep)
+                continue
+            }
+        }
+        let set_json: str = json_object_from_map(resolved_set).encode()
+        let file_hash: str = hash_of(json_list([
+            json_str(options.version),
+            json_str(file_text),
+            json_u64(g.most),
+            json_object([(e.0.clone(), json_str(e.1)) for e in g.refuse.entries_cloned()]),
+        ]).encode())
+
+        match node.each {
+            .None => {
+                let item_seed: str = "${options.seed}/${name}"
+                let maybe_out: Option<std.json.Value> = run_single_node_item(
+                    name,
+                    node.file,
+                    file,
+                    given_map,
+                    resolved_set,
+                    set_json,
+                    file_hash,
+                    item_seed,
+                    .None,
+                    .None,
+                    mut store,
+                    mut rep,
+                    mut faults,
+                )
+                if maybe_out is .Some(v) {
+                    outputs.insert(name.clone(), move v)
+                }
+            }
+            .Some(each_port) => {
+                let list_val: std.json.Value = given_map.get_cloned(each_port) ?? json_null()
+                match json_list_items(list_val) {
+                    .None => {
+                        faults.push(GraphFault {
+                            node: .Some(name.clone()),
+                            input: .Some(each_port.clone()),
+                            item: .None,
+                            line: .None,
+                            message: "${name}: ${each_port} must be a list, for it runs once for each, got ${got_value(list_val)}",
+                        })
+                    }
+                    .Some(items) => {
+                        let made_items: Vec<std.json.Value> = []
+                        let any_failed: bool = false
+                        for idx in 0..items.len() {
+                            let item_v: std.json.Value = items[idx].clone()
+                            let by_key: Option<str> = match node.by {
+                                .None => .None,
+                                .Some(bf) => match extract_by_key(item_v, bf) {
+                                    .Some(bk) => .Some(move bk),
+                                    .None => {
+                                        any_failed = true
+                                        faults.push(GraphFault {
+                                            node: .Some(name.clone()),
+                                            input: .None,
+                                            item: .Some(idx),
+                                            line: .None,
+                                            message: "${name}[${idx}]: the item has no ${std.json.encode(bf)} with a text or a number to go by",
+                                        })
+                                        break
+                                    }
+                                },
+                            }
+                            let item_map: std.BTreeMap<str, std.json.Value> = given_map.clone()
+                            item_map.insert(each_port.clone(), move item_v)
+                            let suffix: str = by_key.clone() ?? "${idx}"
+                            let item_seed: str = "${options.seed}/${name}/${suffix}"
+                            let maybe_out: Option<std.json.Value> = run_single_node_item(
+                                name,
+                                node.file,
+                                file,
+                                item_map,
+                                resolved_set,
+                                set_json,
+                                file_hash,
+                                item_seed,
+                                .Some(idx),
+                                by_key,
+                                mut store,
+                                mut rep,
+                                mut faults,
+                            )
+                            match maybe_out {
+                                .Some(v) => made_items.push(move v),
+                                .None => {
+                                    any_failed = true
+                                    break
+                                }
+                            }
+                        }
+                        if !any_failed {
+                            if file.gives is .Some(gports) {
+                                let pnames: Vec<str> = gports.names()
+                                let zipped: Vec<(str, std.json.Value)> = []
+                                for pi in 0..pnames.len() {
+                                    let pn: str = pnames[pi].clone()
+                                    let col: Vec<std.json.Value> = []
+                                    for mi in 0..made_items.len() {
+                                        col.push(json_get_opt(made_items[mi], pn) ?? json_null())
+                                    }
+                                    zipped.push((move pn, json_list(col)))
+                                }
+                                outputs.insert(name.clone(), json_object(zipped))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        node_reports.insert(move name, rep)
+    }
+
+    // Assemble requested `gives`
+    let result_values: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..want.len() {
+        let gname: str = want[i].clone()
+        if g.plan.gives.get_cloned(gname) is .Some(gfrom) {
+            let pair: (str, str) = parts_of(gfrom)
+            if pair.0 == "input" {
+                if json_get_opt(chk_in.value, pair.1) is .Some(v) {
+                    result_values.insert(move gname, move v)
+                }
+            } else if outputs.get_cloned(pair.0) is .Some(node_out) {
+                let v: std.json.Value = json_get_opt(node_out, pair.1) ?? json_null()
+                result_values.insert(move gname, move v)
+            }
+        }
+    }
+
+    let report: GraphReport = GraphReport { nodes: move node_reports }
+    let res: GraphResult = GraphResult { value: move result_values, report: move report }
+    if faults.len() > 0u64 {
+        fail build_graph_error(move faults, .Some(move res))
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Internal graph helpers
+// ---------------------------------------------------------------------------
+
+priv enum PortLookup {
+    Found { port: Port },
+    Err { message: str },
+    Unresolved,
+}
+
+priv fn graph_unknown(what: str, name: str, all: Vec<str>) -> str {
+    let suggs: Vec<str> = closest(name, all, 1u64)
+    let hint: str = if suggs.len() > 0u64 {
+        "did you mean \"${suggs[0u64]}\"?"
+    } else if all.len() > 0u64 {
+        "there is ${joined(all)}"
+    } else {
+        "there is none"
+    }
+    "there is no ${what} ${std.json.encode(name)}; ${hint}"
+}
+
+priv fn resolve_port_at(
+    from: str,
+    inputs: Ports,
+    plan: GraphPlan,
+    opened: std.BTreeMap<str, OpenFile>,
+    node_names: Vec<str>,
+) -> PortLookup {
+    let pair: (str, str) = parts_of(from)
+    let target: str = pair.0
+    let port_name: str = pair.1
+    if target == "input" {
+        match inputs.get(port_name) {
+            .Some(p) => return PortLookup.Found { port: move p },
+            .None => return PortLookup.Err { message: graph_unknown("input", port_name, inputs.names()) },
+        }
+    }
+    let node: GraphNode = match plan.nodes.get_cloned(target) {
+        .Some(n) => n,
+        .None => {
+            let cands: Vec<str> = ["input"]
+            for i in 0..node_names.len() { cands.push(node_names[i].clone()) }
+            return PortLookup.Err { message: graph_unknown("node", target, cands) }
+        }
+    }
+    let file: OpenFile = match opened.get_cloned(node.file) {
+        .Some(f) => f,
+        .None => return PortLookup.Unresolved,
+    }
+    let gives: Ports = match file.gives {
+        .Some(g) => g,
+        .None => return PortLookup.Unresolved,
+    }
+    let p: Port = match gives.get(port_name) {
+        .Some(found) => found,
+        .None => return PortLookup.Err { message: "${target}: ${graph_unknown("port", port_name, gives.names())}" },
+    }
+    if node.each.is_some() {
+        PortLookup.Found {
+            port: Port { title: .None, description: .None, optional: false, kind: PortKind.Array { items: Box.new(move p), default: .None } },
+        }
+    } else {
+        PortLookup.Found { port: move p }
+    }
+}
+
+priv fn topo_sort_nodes(nodes: std.BTreeMap<str, GraphNode>) -> (Vec<str>, Option<Vec<str>>) {
+    let order: Vec<str> = []
+    let keys: Vec<str> = nodes.keys_cloned()
+    for i in 0..keys.len() {
+        if topo_visit(keys[i], nodes, [], mut order) is .Some(circle) {
+            return (move order, .Some(move circle))
+        }
+    }
+    (move order, .None)
+}
+
+priv fn topo_visit(name: str, nodes: std.BTreeMap<str, GraphNode>, path: Vec<str>, mut order: Vec<str>) -> Option<Vec<str>> {
+    for i in 0..path.len() {
+        if path[i] == name {
+            let cycle: Vec<str> = path.slice(i, path.len())
+            cycle.push(name.clone())
+            return .Some(move cycle)
+        }
+    }
+    if vec_contains_str(order, name) {
+        return .None
+    }
+    let node: GraphNode = match nodes.get_cloned(name) {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let next_path: Vec<str> = path.clone()
+    next_path.push(name.clone())
+    let deps: Vec<str> = needs_of(node)
+    for i in 0..deps.len() {
+        if deps[i] == "input" { continue }
+        if topo_visit(deps[i], nodes, next_path, mut order) is .Some(c) {
+            return .Some(move c)
+        }
+    }
+    order.push(name.clone())
+    .None
+}
+
+priv fn collect_needed_nodes(plan: GraphPlan, want: Vec<str>) -> std.BTreeSet<str> {
+    let needed: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let stack: Vec<str> = []
+    for i in 0..want.len() {
+        if plan.gives.get_cloned(want[i]) is .Some(gfrom) {
+            let pair: (str, str) = parts_of(gfrom)
+            if pair.0 != "input" {
+                stack.push(pair.0)
+            }
+        }
+    }
+    while stack.len() > 0u64 {
+        let cur: str = stack.pop() ?? ""
+        if cur.is_empty() || needed.contains(cur) { continue }
+        let _ = needed.insert(cur.clone())
+        if plan.nodes.get_cloned(cur) is .Some(node) {
+            let deps: Vec<str> = needs_of(node)
+            for i in 0..deps.len() {
+                if deps[i] != "input" && !needed.contains(deps[i]) {
+                    stack.push(deps[i].clone())
+                }
+            }
+        }
+    }
+    needed
+}
+
+priv fn run_single_node_item(
+    node_name: str,
+    file_name: str,
+    file: OpenFile,
+    given_map: std.BTreeMap<str, std.json.Value>,
+    resolved_set: std.BTreeMap<str, std.json.Value>,
+    set_json: str,
+    file_hash: str,
+    item_seed: str,
+    item_idx: Option<u64>,
+    by_key: Option<str>,
+    mut store: Option<MemoryStore>,
+    mut rep: NodeReport,
+    mut faults: Vec<GraphFault>,
+) -> Option<std.json.Value> needs { Host, Kinds } {
+    let raw_in: std.json.Value = json_object_from_map(given_map)
+    // Strip undeclared input fields before computing the cache key so unrelated upstream fields don't bust cache.
+    let cache_in_json: str = match file.input {
+        .Some(in_ports) => {
+            let cut: CheckedPorts = check_ports(in_ports, raw_in, false)
+            if cut.faults.len() == 0u64 { cut.value.encode() } else { raw_in.encode() }
+        }
+        .None => raw_in.encode(),
+    }
+    let cache_key: str = hash_of(json_list([
+        json_str(file_hash),
+        json_str(cache_in_json),
+        json_str(set_json),
+        json_str(item_seed),
+    ]).encode())
+
+    if store is .Some(st) {
+        let local_st: MemoryStore = st.clone()
+        if local_st.get(cache_key) is .Some(cached_json) {
+            store = .Some(move local_st)
+            if (try std.json.Value.parse(cached_json)) is .Ok(v) {
+                rep.kept += 1u64
+                return .Some(move v)
+            }
+        } else {
+            store = .Some(move local_st)
+        }
+    }
+
+    rep.starts += 1u64
+    let mk_opts: MakeOptions = MakeOptions {
+        set: resolved_set.clone(),
+        seed: item_seed.clone(),
+        more: .None,
+        during_fns: [],
+        timeout_ms: .None,
+    }
+    let maybe_gr: Option<GeneratorResult> = try {
+        .Some(file.make(raw_in, mk_opts)?)
+    } catch {
+        OptionsError { message, line, .. } => {
+            push_node_fault(mut faults, node_name, file_name, item_idx, by_key, line, message)
+            .None
+        }
+        CodeError { message, line, .. } => {
+            push_node_fault(mut faults, node_name, file_name, item_idx, by_key, line, message)
+            .None
+        }
+    }
+    match maybe_gr {
+        .Some(gr) => {
+            rep.ran += 1u64
+            if store is .Some(st) {
+                let local_st: MemoryStore = st.clone()
+                local_st.set(cache_key, gr.value.encode())
+                store = .Some(move local_st)
+            }
+            .Some(gr.value)
+        }
+        .None => .None,
+    }
+}
+
+priv fn push_node_fault(
+    mut faults: Vec<GraphFault>,
+    node_name: str,
+    file_name: str,
+    item_idx: Option<u64>,
+    by_key: Option<str>,
+    line: Option<u32>,
+    message: str,
+) {
+    let idx_s: str = match item_idx { .Some(i) => "[${i}]", .None => "" }
+    let by_s: str = match by_key { .Some(b) => " (${b})", .None => "" }
+    let place: str = match line { .Some(l) => ", ${file_name} line ${l}", .None => "" }
+    faults.push(GraphFault {
+        node: .Some(node_name.clone()),
+        input: .None,
+        item: item_idx,
+        line: line,
+        message: "${node_name}${idx_s}${by_s}${place}: ${message}",
+    })
+}
+
+priv fn extract_by_key(item: std.json.Value, field: str) -> Option<str> {
+    if !item.is_object() {
+        return .None
+    }
+    match json_get_opt(item, field) {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                return .Some(move s)
+            }
+            if json_as_finite_f64(v) is .Some(n) {
+                return .Some(format_f64_clean(n))
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn build_graph_error(move faults: Vec<GraphFault>, move partial: Option<GraphResult>) -> GraphError {
+    let msgs: Vec<str> = [f.message.clone() for f in faults]
+    GraphError {
+        message: std.text.join(msgs, "\n"),
+        faults: move faults,
+        partial: move partial,
+    }
+}

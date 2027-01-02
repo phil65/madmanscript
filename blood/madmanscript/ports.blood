@@ -1,0 +1,370 @@
+/// Input and output port schemas (`export const input` and `export const gives`) matching `src/ports.ts`.
+namespace madmanscript
+
+priv const PORT_LIKE: str = "{ width: { type: 'number', minimum: 1 } }"
+
+/// Host-provided validator service for `{ kind: "..." }` custom port kinds.
+pub service Kinds {
+    fn has(kind: str) -> bool
+    fn names() -> Vec<str>
+    fn check(kind: str, value: std.json.Value) -> Vec<str>
+}
+
+/// Default empty `Kinds` layer with no custom host kinds.
+pub layer NoKinds: Kinds {
+    fn has(_kind: str) -> bool { false }
+    fn names() -> Vec<str> { [] }
+    fn check(_kind: str, _value: std.json.Value) -> Vec<str> { [] }
+}
+
+/// Schema variant of a single `Port`.
+pub enum PortKind {
+    Leaf { field: FieldKind },
+    Object { properties: Ports, default: Option<std.json.Value> },
+    Array { items: Box<Port>, default: Option<std.json.Value> },
+    Custom { kind: str },
+}
+
+/// A single declared port (`input` or `gives` field).
+pub struct Port {
+    pub title: Option<str>
+    pub description: Option<str>
+    pub optional: bool
+    pub kind: PortKind
+}
+
+/// Ordered collection of ports.
+pub struct Ports {
+    pub entries: Vec<(str, Port)>
+}
+
+/// Creates an empty `Ports` collection.
+pub fn Ports.empty() -> Ports {
+    Ports { entries: [] }
+}
+
+/// Looks up a port by name.
+pub fn Ports.get(ports: Ports, name: str) -> Option<Port> {
+    for i in 0..ports.entries.len() {
+        if ports.entries[i].0 == name {
+            return .Some(ports.entries[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Returns port names in declaration order.
+pub fn Ports.names(ports: Ports) -> Vec<str> {
+    [e.0.clone() for e in ports.entries]
+}
+
+/// Returns the default value of a `Port` if one is declared.
+pub fn Port.default_json(p: Port) -> Option<std.json.Value> {
+    match p.kind {
+        PortKind.Leaf { field } => {
+            let tmp: Field = Field { title: .None, description: .None, optional: p.optional, kind: field.clone() }
+            tmp.default_json()
+        }
+        PortKind.Object { default, .. } => default.clone(),
+        PortKind.Array { default, .. } => default.clone(),
+        PortKind.Custom { .. } => .None,
+    }
+}
+
+/// A single fault in port declaration or value validation.
+pub struct PortFault {
+    pub port: Option<str>
+    pub message: str
+}
+
+/// Result of checking a value against `Ports`: normalized value (defaults filled / undeclared stripped) and faults.
+pub struct CheckedPorts {
+    pub value: std.json.Value
+    pub faults: Vec<PortFault>
+}
+
+/// Validates a declared `Ports` object, returning the first fault if invalid.
+pub fn wrong_ports(value: std.json.Value) -> Option<PortFault> needs { Kinds } {
+    match parse_ports(value) {
+        .Ok(_) => .None,
+        .Err(f) => .Some(move f),
+    }
+}
+
+/// Parses and validates a declared `Ports` object from JSON.
+pub fn parse_ports(value: std.json.Value) -> Result<Ports, PortFault> needs { Kinds } {
+    if !value.is_object() {
+        return .Err(PortFault { port: .None, message: "must be like ${PORT_LIKE}, got ${got_value(value)}" })
+    }
+    if json_get_opt(value, "type") is .Some(tv) && tv.is_str() {
+        return .Err(PortFault {
+            port: .None,
+            message: "has only the fields by their names, no type and properties around them: ${PORT_LIKE}",
+        })
+    }
+    let raw_entries: Vec<(str, std.json.Value)> = json_object_entries(value)
+    let out: Vec<(str, Port)> = []
+    for i in 0..raw_entries.len() {
+        let name: str = raw_entries[i].0.clone()
+        let pval: std.json.Value = raw_entries[i].1.clone()
+        match parse_single_port(pval) {
+            .Ok(port) => out.push((move name, move port)),
+            .Err(msg) => return .Err(PortFault { port: .Some(name.clone()), message: "${name}: ${msg}" }),
+        }
+    }
+    .Ok(Ports { entries: move out })
+}
+
+/// Checks `given` against `ports`, filling in defaults.
+/// When `strict` is `false` (inputs), undeclared nested fields are stripped; top-level undeclared keys are rejected.
+/// When `strict` is `true` (outputs), undeclared fields at every object level are rejected.
+pub fn check_ports(ports: Ports, given: std.json.Value, strict: bool) -> CheckedPorts needs { Kinds } {
+    if !given.is_object() {
+        return CheckedPorts {
+            value: json_object([]),
+            faults: [PortFault { port: .None, message: "it must be an object, got ${got_value(given)}" }],
+        }
+    }
+    let faults: Vec<PortFault> = []
+    let val: std.json.Value = check_object_ports(ports, given, "", true, strict, .None, mut faults)
+    CheckedPorts { value: move val, faults: move faults }
+}
+
+// ---------------------------------------------------------------------------
+// Internal port parsing & recursive checking
+// ---------------------------------------------------------------------------
+
+priv fn parse_single_port(raw: std.json.Value) -> Result<Port, str> needs { Kinds } {
+    if !raw.is_object() {
+        return .Err("must be like { type: 'number', minimum: 1 }, got ${got_value(raw)}")
+    }
+    let title_opt: Option<str> = match json_get_opt(raw, "title") { .Some(v) => v.as_str(), .None => .None }
+    let desc_opt: Option<str> = match json_get_opt(raw, "description") { .Some(v) => v.as_str(), .None => .None }
+    let optional: bool = match json_get_opt(raw, "optional") { .Some(v) => v.as_bool() ?? false, .None => false }
+
+    if json_has_key(raw, "kind") {
+        let kv: std.json.Value = json_get_opt(raw, "kind") ?? json_null()
+        if kv.as_str() is .Some(ks) && Kinds.has(ks) {
+            if odd_key(raw, ["kind", "title", "description", "optional"]) is .Some(odd) {
+                return .Err(odd)
+            }
+            return .Ok(Port {
+                title: title_opt,
+                description: desc_opt,
+                optional: optional,
+                kind: PortKind.Custom { kind: move ks },
+            })
+        }
+        let all: Vec<str> = Kinds.names()
+        let tail: str = if all.len() > 0u64 {
+            "there is ${quoted(all)}"
+        } else {
+            "the host has none. Say with type what it is"
+        }
+        return .Err("nobody here knows the kind ${got_value(kv)}: ${tail}")
+    }
+
+    let port_types: Vec<str> = ["string", "number", "integer", "boolean", "array", "object"]
+    let type_str: str = match json_get_opt(raw, "type") {
+        .Some(tv) => match tv.as_str() {
+            .Some(s) if vec_contains_str(port_types, s) => s,
+            _ => return .Err("type must be ${quoted(port_types)}, or write { kind: '…' } for one of the host's, got ${got_value(tv)}"),
+        },
+        .None => return .Err("type must be ${quoted(port_types)}, or write { kind: '…' } for one of the host's, got nothing"),
+    }
+
+    if type_str != "object" && type_str != "array" {
+        match parse_field(raw) {
+            .Ok(fld) => return .Ok(Port {
+                title: fld.title,
+                description: fld.description,
+                optional: fld.optional,
+                kind: PortKind.Leaf { field: fld.kind },
+            }),
+            .Err(msg) => return .Err(msg),
+        }
+    }
+
+    if json_has_key(raw, "required") {
+        return .Err("there is no required: write optional: true in what may be missing, the rest isn't")
+    }
+    let inside_key: str = if type_str == "object" { "properties" } else { "items" }
+    let allowed: Vec<str> = field_about_keys()
+    allowed.push(inside_key.clone())
+    if odd_key(raw, allowed) is .Some(odd) {
+        return .Err("${inside_key}: ${odd}")
+    }
+
+    let built: Port = if type_str == "object" {
+        let props_val: std.json.Value = json_get_opt(raw, "properties") ?? json_null()
+        let props: Ports = match parse_ports(props_val) {
+            .Ok(ps) => ps,
+            .Err(pf) => return .Err("properties: ${pf.message}"),
+        }
+        Port {
+            title: title_opt,
+            description: desc_opt,
+            optional: optional,
+            kind: PortKind.Object { properties: move props, default: json_get_opt(raw, "default") },
+        }
+    } else {
+        let items_val: std.json.Value = json_get_opt(raw, "items") ?? json_null()
+        let item_port: Port = match parse_single_port(items_val) {
+            .Ok(p) => p,
+            .Err(msg) => return .Err("items: ${msg}"),
+        }
+        Port {
+            title: title_opt,
+            description: desc_opt,
+            optional: optional,
+            kind: PortKind.Array { items: Box.new(move item_port), default: json_get_opt(raw, "default") },
+        }
+    }
+
+    if json_get_opt(raw, "default") is .Some(def_val) {
+        let wrapper: Ports = Ports { entries: [("default", built.clone())] }
+        let res: CheckedPorts = check_ports(wrapper, json_object([("default", move def_val)]), true)
+        if res.faults.len() > 0u64 {
+            return .Err(res.faults[0u64].message.clone())
+        }
+    }
+    .Ok(move built)
+}
+
+priv fn check_object_ports(
+    all: Ports,
+    value: std.json.Value,
+    path: str,
+    exact: bool,
+    strict: bool,
+    own: Option<str>,
+    mut faults: Vec<PortFault>,
+) -> std.json.Value needs { Kinds } {
+    let declared_names: Vec<str> = all.names()
+    if exact {
+        let given_keys: Vec<str> = json_object_keys(value)
+        for i in 0..given_keys.len() {
+            let k: str = given_keys[i].clone()
+            if !vec_contains_str(declared_names, k) {
+                let suggs: Vec<str> = closest(k, declared_names, 1u64)
+                let instead: str = if suggs.len() > 0u64 {
+                    "did you mean \"${suggs[0u64]}\"?"
+                } else if declared_names.len() > 0u64 {
+                    "there is ${quoted(declared_names)}"
+                } else {
+                    "there is nothing"
+                }
+                let port_name: str = own.clone() ?? k.clone()
+                faults.push(PortFault {
+                    port: .Some(move port_name),
+                    message: "${path}${k} isn't declared; ${instead}",
+                })
+            }
+        }
+    }
+    let out_entries: Vec<(str, std.json.Value)> = []
+    for i in 0..all.entries.len() {
+        let name: str = all.entries[i].0.clone()
+        let port: Port = all.entries[i].1.clone()
+        let one_opt: Option<std.json.Value> = match json_get_opt(value, name) {
+            .Some(v) if !v.is_null() => .Some(move v),
+            _ => port.default_json(),
+        }
+        let owner: str = own.clone() ?? name.clone()
+        match one_opt {
+            .Some(one) => {
+                let checked_val: std.json.Value = check_inside_port(port, one, "${path}${name}", owner, strict, mut faults)
+                out_entries.push((move name, move checked_val))
+            }
+            .None => {
+                if !port.optional {
+                    faults.push(PortFault {
+                        port: .Some(move owner),
+                        message: "${path}${name} is missing",
+                    })
+                }
+            }
+        }
+    }
+    json_object(out_entries)
+}
+
+priv fn check_inside_port(
+    port: Port,
+    value: std.json.Value,
+    path: str,
+    own: str,
+    strict: bool,
+    mut faults: Vec<PortFault>,
+) -> std.json.Value needs { Kinds } {
+    match port.kind {
+        PortKind.Custom { kind } => {
+            let errs: Vec<str> = Kinds.check(kind, value)
+            for i in 0..errs.len() {
+                faults.push(PortFault {
+                    port: .Some(own.clone()),
+                    message: "${path} is no ${kind}: ${errs[i]}",
+                })
+            }
+            value.clone()
+        }
+        PortKind.Object { properties, .. } => {
+            if value.is_object() {
+                check_object_ports(properties, value, "${path}.", strict, strict, .Some(own.clone()), mut faults)
+            } else {
+                faults.push(PortFault {
+                    port: .Some(own.clone()),
+                    message: "${path} must be an object, got ${got_value(value)}",
+                })
+                value.clone()
+            }
+        }
+        PortKind.Array { items, .. } => {
+            let elem_list: Vec<std.json.Value> = match json_list_items(value) {
+                .Some(xs) => xs,
+                .None => {
+                    faults.push(PortFault {
+                        port: .Some(own.clone()),
+                        message: "${path} must be a list, got ${got_value(value)}",
+                    })
+                    return value.clone()
+                }
+            }
+            let item_port: Port = items.get()
+            let out_items: Vec<std.json.Value> = []
+            for i in 0..elem_list.len() {
+                let raw_elem: std.json.Value = elem_list[i].clone()
+                let resolved: Option<std.json.Value> = if !raw_elem.is_null() {
+                    .Some(move raw_elem)
+                } else {
+                    item_port.default_json()
+                }
+                match resolved {
+                    .Some(one) => {
+                        let checked_item: std.json.Value = check_inside_port(item_port, one, "${path}[${i}]", own, strict, mut faults)
+                        out_items.push(move checked_item)
+                    }
+                    .None => {
+                        if !item_port.optional {
+                            faults.push(PortFault {
+                                port: .Some(own.clone()),
+                                message: "${path}[${i}] is missing",
+                            })
+                        }
+                        out_items.push(json_null())
+                    }
+                }
+            }
+            json_list(out_items)
+        }
+        PortKind.Leaf { field } => {
+            if must_be_kind(field, value) is .Some(must) {
+                faults.push(PortFault {
+                    port: .Some(own.clone()),
+                    message: "${path} must be ${must}, got ${got_value(value)}",
+                })
+            }
+            value.clone()
+        }
+    }
+}

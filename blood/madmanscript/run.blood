@@ -1,0 +1,986 @@
+/// Interactive talking runs (`start`, `ask`, `show`, `tools`, `SavedRun` replay) matching `src/run.ts`.
+namespace madmanscript
+
+priv const RUN_MOST_EVENTS: u64 = 1000u64
+priv const RUN_ASK_NAME: str = "ask"
+priv const RUN_SHEET_NAME: str = "<sheet>"
+priv const RUN_CALL_FN: str = "__mms_talk_call__"
+priv const RUN_SHOW_FN: str = "__mms_talk_show__"
+
+/// Host service supplying tool implementations and optional step-by-step confirmation.
+pub service Tools {
+    fn names() -> Vec<str>
+    fn call(name: str, input: std.json.Value, call_id: str) -> ToolOutcome
+    fn confirm(name: str, input: std.json.Value) -> bool
+}
+
+/// Outcome returned by a host `Tools.call` implementation.
+pub enum ToolOutcome {
+    Value { value: std.json.Value },
+    Error { message: str },
+}
+
+/// Default empty `Tools` layer with no tools.
+pub layer NoTools: Tools {
+    fn names() -> Vec<str> { [] }
+    fn call(name: str, _input: std.json.Value, _call_id: str) -> ToolOutcome {
+        ToolOutcome.Error { message: "tools.${name} is no longer available: ask the host to restore it or use another tool" }
+    }
+    fn confirm(_name: str, _input: std.json.Value) -> bool { false }
+}
+
+/// Outcome of a completed `ask` or `tool` call.
+pub enum CallOutcome {
+    Value { value: std.json.Value },
+    Error { message: str },
+    Declined,
+}
+
+/// Recorded completed call entry stored in `SavedRun`.
+pub struct SavedCall {
+    pub id: str
+    pub name: str
+    pub input: std.json.Value
+    pub outcome: CallOutcome
+}
+
+/// Plain JSON-serializable snapshot of a deterministic talking run (`version: 0`).
+pub struct SavedRun {
+    pub version: u64
+    pub tools: Vec<str>
+    pub calls: Vec<SavedCall>
+    pub pictures: Option<str>
+}
+
+/// Converts a `SavedRun` to plain JSON.
+pub fn SavedRun.to_json(s: SavedRun) -> std.json.Value {
+    let call_items: Vec<std.json.Value> = []
+    for i in 0..s.calls.len() {
+        let c: SavedCall = s.calls[i].clone()
+        let entries: Vec<(str, std.json.Value)> = [
+            ("id", json_str(c.id)),
+            ("name", json_str(c.name)),
+            ("input", c.input),
+        ]
+        match c.outcome {
+            CallOutcome.Value { value } => entries.push(("value", move value)),
+            CallOutcome.Error { message } => entries.push(("error", json_str(message))),
+            CallOutcome.Declined => entries.push(("declined", json_bool(true))),
+        }
+        call_items.push(json_object(entries))
+    }
+    let root: Vec<(str, std.json.Value)> = [
+        ("version", json_u64(s.version)),
+        ("tools", json_list([json_str(t) for t in s.tools])),
+        ("calls", json_list(call_items)),
+    ]
+    if s.pictures is .Some(pid) {
+        root.push(("pictures", json_str(pid)))
+    }
+    json_object(root)
+}
+
+/// Restores a `SavedRun` from plain JSON.
+pub fn SavedRun.from_json(raw: std.json.Value) -> SavedRun fails { CodeError } {
+    let broken_err: CodeError = CodeError {
+        message: "the saved run is broken: start it again without saved",
+        line: .None,
+        kind: ErrorKind.Run,
+        logs: [],
+        column: .None,
+    }
+    if !raw.is_object() {
+        fail broken_err
+    }
+    let ver: u64 = match json_get_opt(raw, "version") {
+        .Some(v) => match json_as_safe_int(v) {
+            .Some(n) if n == 0i64 || n == 1i64 => n.to_u64(),
+            _ => fail broken_err,
+        },
+        .None => fail broken_err,
+    }
+    let tool_list: Vec<str> = match json_get_opt(raw, "tools") {
+        .None => [],
+        .Some(tv) => match json_str_list(tv) {
+            .Some(xs) => xs,
+            .None => fail broken_err,
+        },
+    }
+    let calls_raw: Vec<std.json.Value> = match json_get_opt(raw, "calls") {
+        .Some(cv) => match json_list_items(cv) {
+            .Some(xs) => xs,
+            .None => fail broken_err,
+        },
+        .None => fail broken_err,
+    }
+    let calls: Vec<SavedCall> = []
+    for i in 0..calls_raw.len() {
+        let entry: std.json.Value = calls_raw[i].clone()
+        if !entry.is_object() { fail broken_err }
+        let id: str = match json_get_opt(entry, "id") { .Some(v) => match v.as_str() { .Some(s) => s, .None => fail broken_err }, .None => fail broken_err }
+        let name: str = match json_get_opt(entry, "name") { .Some(v) => match v.as_str() { .Some(s) => s, .None => fail broken_err }, .None => fail broken_err }
+        let inp: std.json.Value = match json_get_opt(entry, "input") { .Some(v) => v, .None => fail broken_err }
+        let outcome: CallOutcome = if json_has_key(entry, "value") {
+            CallOutcome.Value { value: json_get_opt(entry, "value") ?? json_null() }
+        } else if json_get_opt(entry, "error") is .Some(ev) && ev.as_str() is .Some(es) {
+            CallOutcome.Error { message: move es }
+        } else if json_get_opt(entry, "declined") is .Some(dv) && dv.as_bool() == .Some(true) {
+            CallOutcome.Declined
+        } else {
+            fail broken_err
+        }
+        calls.push(SavedCall { id: move id, name: move name, input: move inp, outcome: move outcome })
+    }
+    let pics: Option<str> = match json_get_opt(raw, "pictures") {
+        .Some(pv) => pv.as_str(),
+        .None => .None,
+    }
+    SavedRun { version: ver, tools: move tool_list, calls: move calls, pictures: move pics }
+}
+
+/// Plain event emitted by an interactive `RunSession`.
+pub enum RunEvent {
+    Show { id: str, data: std.json.Value, view: Option<std.json.Value>, line: Option<u32> },
+    Update { id: str, data: std.json.Value, line: Option<u32> },
+    Ask { id: str, message: str, fields: Fields, schema: AskSchema, view: Option<std.json.Value>, line: Option<u32> },
+    Tool { id: str, name: str, input: std.json.Value, waits: bool, line: Option<u32> },
+    Done { id: str, outcome: CallOutcome },
+    Fail { error: CodeError },
+}
+
+/// An open interaction waiting for `answer` or `decline`.
+pub enum OpenPrompt {
+    Ask { id: str, message: str, fields: Fields, schema: AskSchema, view: Option<std.json.Value>, line: Option<u32> },
+    Tool { id: str, name: str, input: std.json.Value, line: Option<u32> },
+}
+
+/// Options for starting an interactive talking run.
+pub struct StartOptions {
+    pub tool_names: Option<Vec<str>>
+    pub saved: Option<SavedRun>
+    pub talk: bool
+}
+
+/// Creates default `StartOptions`.
+pub fn StartOptions.default() -> StartOptions {
+    StartOptions {
+        tool_names: .None,
+        saved: .None,
+        talk: true,
+    }
+}
+
+/// Stateful replay-driven interactive run session (`ask`, `show`, `status.update`, `tools`, `SavedRun`).
+pub struct RunSession {
+    priv source: str
+    priv stripped_source: str
+    priv main_name: str
+    priv is_bare: bool
+    priv gen_opts: GeneratorOptions
+    priv input_val: std.json.Value
+    priv seed: str
+    priv settings_val: std.json.Value
+    priv gives: Option<Ports>
+    priv talk: bool
+    priv tool_names: Vec<str>
+    priv history: std.BTreeMap<str, SavedCall>
+    priv history_order: Vec<str>
+    priv told_keys: std.BTreeSet<str>
+    priv all_events: Vec<RunEvent>
+    priv open_prompt: Option<OpenPrompt>
+    priv finished: Option<Result<std.json.Value, CodeError>>
+    priv logs: Vec<str>
+    priv stopped: bool
+}
+
+/// Starts a talking run on a bare JS/TS snippet (without `export default`), matching `codeOf(...).start(...)`.
+pub fn start_code(
+    source: str,
+    options: CodeOptions,
+    input_data: std.BTreeMap<str, std.json.Value>,
+    start_opts: StartOptions,
+) -> RunSession fails { CodeError } {
+    let gen_opts: GeneratorOptions = GeneratorOptions.new(options.timeout_ms, options.most)
+    gen_opts.clock = options.clock
+    gen_opts.max_steps = options.max_steps
+    gen_opts.trusted = !options.foreign
+    let tool_names: Vec<str> = resolve_initial_tools(start_opts)?
+    let session: RunSession = init_session(
+        source,
+        source,
+        "",
+        true,
+        gen_opts,
+        json_object_from_map(input_data),
+        "0",
+        json_object([]),
+        .None,
+        start_opts.talk && options.talk,
+        tool_names,
+        start_opts.saved,
+    )?
+    session
+}
+
+/// Starts a talking run for an opened madmanscript file (`OpenFile.start`).
+pub fn start_file_run(
+    source: str,
+    gen_opts: GeneratorOptions,
+    input_val: std.json.Value,
+    seed: str,
+    settings_val: std.json.Value,
+    gives: Option<Ports>,
+    start_opts: StartOptions,
+) -> RunSession fails { CodeError } {
+    let tool_names: Vec<str> = resolve_initial_tools(start_opts)?
+    let talk_before: str = build_talk_prelude(tool_names, start_opts.talk)
+    let gen: Generator = generator_extended(source, gen_opts, talk_before, [RUN_CALL_FN, RUN_SHOW_FN])?
+    init_session(
+        source,
+        gen.stripped_source,
+        gen.main_name,
+        false,
+        gen_opts,
+        input_val,
+        seed,
+        settings_val,
+        gives,
+        start_opts.talk,
+        tool_names,
+        start_opts.saved,
+    )?
+}
+
+/// Advances the session until it finishes, fails, or pauses on an open `ask` or `waits` tool call.
+pub fn RunSession.step(mut s: RunSession) needs { Host, Tools, Kinds } {
+    if s.finished.is_some() || s.stopped {
+        return
+    }
+    // Sync tool names from Tools service if none were pinned yet and no saved run pinned them.
+    if s.tool_names.len() == 0u64 && s.history_order.len() == 0u64 {
+        let svc_tools: Vec<str> = Tools.names()
+        if svc_tools.len() > 0u64 {
+            s.tool_names = move svc_tools
+        }
+    }
+    let talk_before: str = build_talk_prelude(s.tool_names, s.talk)
+    let base_before: str = if s.gen_opts.clock { "" } else { steady_prelude_js() }
+    let full_before: str = if s.is_bare {
+        "${base_before}${talk_before}"
+    } else {
+        "${base_before}${dice_prelude_js()}${talk_before}"
+    }
+    let guard_len: u64 = if !s.gen_opts.trusted { regex_guard_js("__madmanscript_check_regex__").len() } else { 0u64 }
+    let total_before_len: u64 = guard_len + full_before.len()
+    let source_lines: u32 = count_lines(s.source)
+
+    let init_state: RunStepState = RunStepState {
+        most: s.gen_opts.most,
+        talk: s.talk,
+        before_len: total_before_len,
+        source_lines: source_lines,
+        call_seq: 0u64,
+        show_seq: 0u64,
+        history: s.history.clone(),
+        history_order: s.history_order.clone(),
+        told_keys: s.told_keys.clone(),
+        events: s.all_events.clone(),
+        paused: .None,
+        early_error: .None,
+    }
+
+    let step_res: (Result<CodeResult, CodeError>, RunStepState) = provide {
+        RunStepCtrlMem(init_state),
+        RunTalkHost(Dice.new(s.seed), build_refused_map(s.gen_opts)),
+    } {
+        let exec_res: Result<CodeResult, CodeError> = try {
+            if s.is_bare {
+                let code_opts: CodeOptions = CodeOptions.new(s.gen_opts.timeout_ms, s.gen_opts.most)
+                code_opts.clock = s.gen_opts.clock
+                code_opts.max_steps = s.gen_opts.max_steps
+                code_opts.foreign = !s.gen_opts.trusted
+                code_opts.typescript = true
+                code_opts.before = full_before
+                let code_in: CodeInput = CodeInput {
+                    host_fns: build_talk_host_fns(s.gen_opts),
+                    data: json_obj_to_map(s.input_val),
+                }
+                run_code(s.source, code_opts, code_in)?
+            } else {
+                let after: str = "if (typeof ${s.main_name} !== 'function') throw new Error('what \"export default\" stands before is no function'); ${HOST_BEGIN_FN}(); return ${s.main_name}(${HOST_DATA_VAR}.input, ${HOST_DICE_VAR}, ${HOST_DATA_VAR}.settings, null)"
+                let code_opts: CodeOptions = CodeOptions.new(s.gen_opts.timeout_ms, s.gen_opts.most)
+                code_opts.clock = s.gen_opts.clock
+                code_opts.max_steps = s.gen_opts.max_steps
+                code_opts.foreign = !s.gen_opts.trusted
+                code_opts.typescript = true
+                code_opts.before = full_before
+                code_opts.after = move after
+                let data_map: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+                data_map.insert(HOST_DATA_VAR.clone(), json_object([
+                    ("asked", json_null()),
+                    ("input", s.input_val.clone()),
+                    ("settings", s.settings_val.clone()),
+                    ("more", json_null()),
+                ]))
+                let code_in: CodeInput = CodeInput {
+                    host_fns: build_talk_host_fns(s.gen_opts),
+                    data: move data_map,
+                }
+                run_code(s.stripped_source, code_opts, code_in)?
+            }
+        }
+        let after_state: RunStepState = RunStepCtrl.snapshot()
+        (move exec_res, move after_state)
+    }
+
+    let st: RunStepState = step_res.1
+    s.history = st.history
+    s.history_order = st.history_order
+    s.told_keys = st.told_keys
+    s.all_events = st.events
+
+    if st.paused is .Some(prompt) {
+        s.open_prompt = .Some(move prompt)
+        return
+    }
+    s.open_prompt = .None
+
+    match step_res.0 {
+        .Ok(cr) => {
+            s.logs = cr.logs.clone()
+            if cr.cut {
+                let err: CodeError = CodeError {
+                    message: "it gives back more than ${format_kb(s.gen_opts.most)} kB",
+                    line: .None,
+                    kind: ErrorKind.Run,
+                    logs: cr.logs,
+                    column: .None,
+                }
+                s.all_events.push(RunEvent.Fail { error: err.clone() })
+                s.finished = .Some(.Err(move err))
+                return
+            }
+            if s.gives is .Some(ports) {
+                let chk: CheckedPorts = check_ports(ports, cr.value, true)
+                if chk.faults.len() > 0u64 {
+                    let lim: u64 = if chk.faults.len() < MOST_PORT_FAULTS { chk.faults.len() } else { MOST_PORT_FAULTS }
+                    let msgs: Vec<str> = ["what it gives back: ${chk.faults[i].message}" for i in 0..lim]
+                    if chk.faults.len() > MOST_PORT_FAULTS {
+                        msgs.push("and ${chk.faults.len() - MOST_PORT_FAULTS} more like these")
+                    }
+                    let err: CodeError = CodeError {
+                        message: std.text.join(msgs, "\n"),
+                        line: line_of_constant(s.stripped_source, "gives", chk.faults[0u64].port),
+                        kind: ErrorKind.Run,
+                        logs: cr.logs,
+                        column: .None,
+                    }
+                    s.all_events.push(RunEvent.Fail { error: err.clone() })
+                    s.finished = .Some(.Err(move err))
+                    return
+                }
+                if s.gen_opts.most > 0u64 && chk.value.encode().len() > s.gen_opts.most {
+                    let err: CodeError = CodeError {
+                        message: "it gives back more than ${format_kb(s.gen_opts.most)} kB",
+                        line: .None,
+                        kind: ErrorKind.Run,
+                        logs: cr.logs,
+                        column: .None,
+                    }
+                    s.all_events.push(RunEvent.Fail { error: err.clone() })
+                    s.finished = .Some(.Err(move err))
+                    return
+                }
+                s.finished = .Some(.Ok(chk.value))
+            } else {
+                s.finished = .Some(.Ok(cr.value))
+            }
+        }
+        .Err(err) => {
+            s.logs = err.logs.clone()
+            s.all_events.push(RunEvent.Fail { error: err.clone() })
+            s.finished = .Some(.Err(move err))
+        }
+    }
+}
+
+/// Returns the currently open `Ask` or waiting `Tool` prompt, if paused.
+pub fn RunSession.open(s: RunSession) -> Option<OpenPrompt> {
+    s.open_prompt.clone()
+}
+
+/// Returns all events emitted by this run so far (deduplicated across replays).
+pub fn RunSession.events(s: RunSession) -> Vec<RunEvent> {
+    s.all_events.clone()
+}
+
+/// Returns captured console log lines once finished or failed.
+pub fn RunSession.logs(s: RunSession) -> Vec<str> {
+    s.logs.clone()
+}
+
+/// Returns the final result or `CodeError` once the run has completed, or `.None` while still open.
+pub fn RunSession.result(s: RunSession) -> Option<Result<std.json.Value, CodeError>> {
+    s.finished.clone()
+}
+
+/// Answers an open `ask` question (validating against its fields) or approves a waiting tool call,
+/// then advances the session. Returns any validation faults (empty when accepted).
+pub fn RunSession.answer(mut s: RunSession, id: str, value: Option<std.json.Value>) -> Vec<AnswerFault> needs { Host, Tools, Kinds } {
+    if s.history.contains(id) {
+        return [AnswerFault { field: .None, message: "it is answered already" }]
+    }
+    let prompt: OpenPrompt = match s.open_prompt.clone() {
+        .Some(p) => p,
+        .None => return [AnswerFault { field: .None, message: "there is no question or call \"${id}\"" }],
+    }
+    match prompt {
+        OpenPrompt.Ask { id: pid, message, fields, view, .. } => {
+            if pid != id {
+                return [AnswerFault { field: .None, message: "there is no question or call \"${id}\"" }]
+            }
+            let given: std.json.Value = value ?? json_object([])
+            let checked: AnswerResult = answer_for(fields, given)
+            if checked.faults.len() > 0u64 {
+                return checked.faults
+            }
+            let ans_val: std.json.Value = json_object_from_map(checked.answer)
+            let outcome: CallOutcome = CallOutcome.Value { value: ans_val }
+            let ask_input: std.json.Value = build_ask_input_json(message, fields, view)
+            record_completed_call(mut s, id, RUN_ASK_NAME, ask_input, outcome)
+            s.open_prompt = .None
+            s.step()
+            []
+        }
+        OpenPrompt.Tool { id: pid, name, input, .. } => {
+            if pid != id {
+                return [AnswerFault { field: .None, message: "there is no question or call \"${id}\"" }]
+            }
+            let outcome: CallOutcome = execute_tool_now(name, input, id, s.gen_opts.most)
+            record_completed_call(mut s, id, name, input, outcome)
+            s.open_prompt = .None
+            s.step()
+            []
+        }
+    }
+}
+
+/// Declines the currently open `ask` (returning `null` to the program) or waiting tool call (throwing),
+/// then advances the session.
+pub fn RunSession.decline(mut s: RunSession, id: str) needs { Host, Tools, Kinds } {
+    if s.history.contains(id) {
+        return
+    }
+    let prompt: OpenPrompt = match s.open_prompt.clone() {
+        .Some(p) => p,
+        .None => return,
+    }
+    match prompt {
+        OpenPrompt.Ask { id: pid, message, fields, view, .. } if pid == id => {
+            let ask_input: std.json.Value = build_ask_input_json(message, fields, view)
+            record_completed_call(mut s, id, RUN_ASK_NAME, ask_input, CallOutcome.Declined)
+            s.open_prompt = .None
+            s.step()
+        }
+        OpenPrompt.Tool { id: pid, name, input, .. } if pid == id => {
+            record_completed_call(mut s, id, name, input, CallOutcome.Declined)
+            s.open_prompt = .None
+            s.step()
+        }
+        _ => {}
+    }
+}
+
+/// Captures a plain JSON-serializable `SavedRun` containing all completed calls so far.
+pub fn RunSession.save(mut s: RunSession, stop_after: bool) -> SavedRun {
+    let calls: Vec<SavedCall> = []
+    for i in 0..s.history_order.len() {
+        if s.history.get_cloned(s.history_order[i]) is .Some(c) {
+            calls.push(move c)
+        }
+    }
+    if stop_after {
+        s.stop()
+    }
+    SavedRun {
+        version: 0u64,
+        tools: s.tool_names.clone(),
+        calls: move calls,
+        pictures: .None,
+    }
+}
+
+/// Stops the run immediately.
+pub fn RunSession.stop(mut s: RunSession) {
+    s.stopped = true
+    s.open_prompt = .None
+    if s.finished.is_none() {
+        s.finished = .Some(.Err(CodeError {
+            message: "stopped",
+            line: .None,
+            kind: ErrorKind.Run,
+            logs: s.logs.clone(),
+            column: .None,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal replay state & host bridge for talking runs
+// ---------------------------------------------------------------------------
+
+priv struct RunStepState {
+    pub most: u64
+    pub talk: bool
+    pub before_len: u64
+    pub source_lines: u32
+    pub call_seq: u64
+    pub show_seq: u64
+    pub history: std.BTreeMap<str, SavedCall>
+    pub history_order: Vec<str>
+    pub told_keys: std.BTreeSet<str>
+    pub events: Vec<RunEvent>
+    pub paused: Option<OpenPrompt>
+    pub early_error: Option<str>
+}
+
+priv service RunStepCtrl {
+    fn on_call(name: str, given: std.json.Value, stack: str) -> HostOutcome
+    fn on_show(old_id: Option<str>, data: std.json.Value, view: Option<std.json.Value>, stack: str) -> HostOutcome
+    fn snapshot() -> RunStepState
+}
+
+priv fn make_run_step_mutex(init: RunStepState) -> std.sync.Shared<std.sync.Mutex<RunStepState>> {
+    std.sync.Shared.new_mutex<RunStepState>(init.clone())
+}
+
+priv layer RunStepCtrlMem(init: RunStepState): RunStepCtrl needs { Tools } {
+    let st: std.sync.Shared<std.sync.Mutex<RunStepState>> = make_run_step_mutex(init)
+
+    fn on_call(name: str, given: std.json.Value, stack: str) -> HostOutcome {
+        std.sync.Shared.with_mutex<RunStepState, HostOutcome>(st, { mut s =>
+            s.call_seq += 1u64
+            if s.call_seq > RUN_MOST_EVENTS {
+                return HostOutcome.Fail { message: "more than ${RUN_MOST_EVENTS} questions and calls" }
+            }
+            let id: str = "${s.call_seq}"
+            let line: Option<u32> = line_in_stack(stack, s.before_len, s.source_lines)
+            let is_question: bool = name == RUN_ASK_NAME && s.talk
+
+            // Validate ask arguments before checking size or replay
+            let parsed_fields: Fields = Fields.empty()
+            let ask_msg: str = ""
+            let ask_view: Option<std.json.Value> = .None
+            if is_question {
+                let msg_val: Option<std.json.Value> = json_get_opt(given, "message")
+                ask_msg = match msg_val {
+                    .Some(mv) => match mv.as_str() {
+                        .Some(ms) if !ms.trim().is_empty() => ms,
+                        _ => return HostOutcome.Fail { message: "the question is missing: ask('How many days?', { days: { type: 'integer' } })" },
+                    },
+                    .None => return HostOutcome.Fail { message: "the question is missing: ask('How many days?', { days: { type: 'integer' } })" },
+                }
+                let flds_val: std.json.Value = json_get_opt(given, "fields") ?? json_object([])
+                match parse_fields(flds_val) {
+                    .Ok(f) => parsed_fields = move f,
+                    .Err(emsg) => return HostOutcome.Fail { message: move emsg },
+                }
+                ask_view = match json_get_opt(given, "view") {
+                    .Some(vv) if !vv.is_null() => {
+                        if !is_valid_a2ui_view(vv) {
+                            return HostOutcome.Fail { message: "view must be a list of A2UI components, one of them with id: 'root'" }
+                        }
+                        .Some(move vv)
+                    }
+                    _ => .None,
+                }
+            }
+
+            let enc: str = given.encode()
+            if s.most > 0u64 && enc.len() > s.most {
+                return HostOutcome.Fail { message: "what ${name} is given is more than ${format_kb(s.most)} kB" }
+            }
+
+            // Check replay history
+            if s.history.get_cloned(id) is .Some(known) {
+                let canonical_given: std.json.Value = if is_question {
+                    build_ask_input_json(ask_msg, parsed_fields, ask_view)
+                } else {
+                    given.clone()
+                }
+                if known.name != name || known.input.encode() != canonical_given.encode() {
+                    return HostOutcome.Fail {
+                        message: "the program goes another way than before: call ${id} was ${known.name}, with another input or file",
+                    }
+                }
+                // Emit call/ask and done once if not yet told in this session
+                if is_question {
+                    let schema: AskSchema = ask_schema_of(parsed_fields)
+                    emit_once(mut s, "call ${id}", RunEvent.Ask {
+                        id: id.clone(),
+                        message: move ask_msg,
+                        fields: move parsed_fields,
+                        schema: move schema,
+                        view: move ask_view,
+                        line: line,
+                    })
+                } else {
+                    emit_once(mut s, "call ${id}", RunEvent.Tool {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: given.clone(),
+                        waits: false,
+                        line: line,
+                    })
+                }
+                emit_once(mut s, "done ${id}", RunEvent.Done { id: id.clone(), outcome: known.outcome.clone() })
+                return outcome_to_host(known.outcome, name, is_question)
+            }
+
+            // Fresh call
+            if is_question {
+                let schema: AskSchema = ask_schema_of(parsed_fields)
+                let prompt: OpenPrompt = OpenPrompt.Ask {
+                    id: id.clone(),
+                    message: ask_msg.clone(),
+                    fields: parsed_fields.clone(),
+                    schema: schema.clone(),
+                    view: ask_view.clone(),
+                    line: line,
+                }
+                emit_once(mut s, "call ${id}", RunEvent.Ask {
+                    id: id.clone(),
+                    message: move ask_msg,
+                    fields: move parsed_fields,
+                    schema: move schema,
+                    view: move ask_view,
+                    line: line,
+                })
+                s.paused = .Some(move prompt)
+                return HostOutcome.Interrupt
+            }
+
+            // Tool call: check confirmation
+            let waits: bool = Tools.confirm(name, given)
+            emit_once(mut s, "call ${id}", RunEvent.Tool {
+                id: id.clone(),
+                name: name.clone(),
+                input: given.clone(),
+                waits: waits,
+                line: line,
+            })
+            if waits {
+                s.paused = .Some(OpenPrompt.Tool {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: given.clone(),
+                    line: line,
+                })
+                return HostOutcome.Interrupt
+            }
+
+            // Execute tool synchronously, record in history, and return directly to VM
+            let outcome: CallOutcome = execute_tool_now(name, given, id, s.most)
+            s.history.insert(id.clone(), SavedCall {
+                id: id.clone(),
+                name: name.clone(),
+                input: given.clone(),
+                outcome: outcome.clone(),
+            })
+            s.history_order.push(id.clone())
+            emit_once(mut s, "done ${id}", RunEvent.Done { id: id.clone(), outcome: outcome.clone() })
+            outcome_to_host(outcome, name, false)
+        })
+    }
+
+    fn on_show(old_id: Option<str>, data: std.json.Value, view: Option<std.json.Value>, stack: str) -> HostOutcome {
+        std.sync.Shared.with_mutex<RunStepState, HostOutcome>(st, { mut s =>
+            s.show_seq += 1u64
+            if s.show_seq > RUN_MOST_EVENTS {
+                return HostOutcome.Fail { message: "shows more than ${RUN_MOST_EVENTS} things" }
+            }
+            if view is .Some(vv) && !is_valid_a2ui_view(vv) {
+                return HostOutcome.Fail { message: "view must be a list of A2UI components, one of them with id: 'root'" }
+            }
+            if s.most > 0u64 && data.encode().len() > s.most {
+                return HostOutcome.Fail { message: "what is shown is more than ${format_kb(s.most)} kB" }
+            }
+            let line: Option<u32> = line_in_stack(stack, s.before_len, s.source_lines)
+            match old_id {
+                .Some(id) => {
+                    emit_once(mut s, "show ${s.show_seq}", RunEvent.Update {
+                        id: id.clone(),
+                        data: data.clone(),
+                        line: line,
+                    })
+                    HostOutcome.Value { value: json_str(id) }
+                }
+                .None => {
+                    let id: str = "show-${s.show_seq}"
+                    emit_once(mut s, "show ${s.show_seq}", RunEvent.Show {
+                        id: id.clone(),
+                        data: data.clone(),
+                        view: view.clone(),
+                        line: line,
+                    })
+                    HostOutcome.Value { value: json_str(id) }
+                }
+            }
+        })
+    }
+
+    fn snapshot() -> RunStepState {
+        std.sync.Shared.with_mutex<RunStepState, RunStepState>(st, { mut s => s.clone() })
+    }
+}
+
+priv layer RunTalkHost(dice: Dice, refused: std.BTreeMap<str, str>): Host needs { Host, RunStepCtrl } {
+    fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome {
+        if name == HOST_BEGIN_FN {
+            return HostOutcome.Value { value: json_null() }
+        }
+        if name == HOST_ROLL_FN {
+            let rname: str = match extract_roll_name(args) {
+                .Ok(s) => s,
+                .Err(msg) => return HostOutcome.Fail { message: move msg },
+            }
+            return HostOutcome.Value { value: json_f64(dice.roll(rname)) }
+        }
+        if name == RUN_CALL_FN {
+            let cname: str = if args.len() > 0u64 { args[0u64].as_str() ?? "" } else { "" }
+            let given: std.json.Value = if args.len() > 1u64 { args[1u64].clone() } else { json_null() }
+            let stack: str = if args.len() > 2u64 { args[2u64].as_str() ?? "" } else { "" }
+            return RunStepCtrl.on_call(cname, given, stack)
+        }
+        if name == RUN_SHOW_FN {
+            let old_id: Option<str> = if args.len() > 0u64 && !args[0u64].is_null() { args[0u64].as_str() } else { .None }
+            let has_data: bool = if args.len() > 4u64 { args[4u64].as_bool() ?? true } else { true }
+            if !has_data {
+                return HostOutcome.Fail { message: "nothing to show: show('text') or show({ … }, { view: [ … ] })" }
+            }
+            let data: std.json.Value = if args.len() > 1u64 { args[1u64].clone() } else { json_null() }
+            let view: Option<std.json.Value> = if args.len() > 2u64 && !args[2u64].is_null() { .Some(args[2u64].clone()) } else { .None }
+            let stack: str = if args.len() > 3u64 { args[3u64].as_str() ?? "" } else { "" }
+            return RunStepCtrl.on_show(old_id, data, view, stack)
+        }
+        if refused.get_cloned(name) is .Some(why) {
+            return HostOutcome.Fail { message: move why }
+        }
+        Host.call(name, args)
+    }
+}
+
+priv fn resolve_initial_tools(start_opts: StartOptions) -> Vec<str> fails { CodeError } {
+    if start_opts.saved is .Some(saved) {
+        if saved.version != 0u64 {
+            fail CodeError {
+                message: "this run was saved with a clock: set clock: true to go on",
+                line: .None,
+                kind: ErrorKind.Run,
+                logs: [],
+                column: .None,
+            }
+        }
+        if saved.tools.len() > 0u64 {
+            return saved.tools.clone()
+        }
+    }
+    start_opts.tool_names.clone() ?? []
+}
+
+priv fn init_session(
+    source: str,
+    stripped_source: str,
+    main_name: str,
+    is_bare: bool,
+    gen_opts: GeneratorOptions,
+    input_val: std.json.Value,
+    seed: str,
+    settings_val: std.json.Value,
+    gives: Option<Ports>,
+    talk: bool,
+    tool_names: Vec<str>,
+    saved_opt: Option<SavedRun>,
+) -> RunSession fails { CodeError } {
+    let history: std.BTreeMap<str, SavedCall> = std.BTreeMap.new<str, SavedCall>()
+    let history_order: Vec<str> = []
+    if saved_opt is .Some(saved) {
+        if saved.version == 0u64 && gen_opts.clock {
+            fail CodeError {
+                message: "this run was saved without a clock: omit clock to go on",
+                line: .None,
+                kind: ErrorKind.Run,
+                logs: [],
+                column: .None,
+            }
+        }
+        for i in 0..saved.calls.len() {
+            let c: SavedCall = saved.calls[i].clone()
+            history_order.push(c.id.clone())
+            history.insert(c.id.clone(), move c)
+        }
+    }
+    RunSession {
+        source: source.clone(),
+        stripped_source: stripped_source.clone(),
+        main_name: main_name.clone(),
+        is_bare: is_bare,
+        gen_opts: gen_opts.clone(),
+        input_val: input_val.clone(),
+        seed: seed.clone(),
+        settings_val: settings_val.clone(),
+        gives: gives.clone(),
+        talk: talk,
+        tool_names: tool_names.clone(),
+        history: move history,
+        history_order: move history_order,
+        told_keys: std.BTreeSet.new<str>(),
+        all_events: [],
+        open_prompt: .None,
+        finished: .None,
+        logs: [],
+        stopped: false,
+    }
+}
+
+priv fn record_completed_call(mut s: RunSession, id: str, name: str, input: std.json.Value, outcome: CallOutcome) {
+    s.history.insert(id.clone(), SavedCall {
+        id: id.clone(),
+        name: name.clone(),
+        input: input.clone(),
+        outcome: outcome.clone(),
+    })
+    s.history_order.push(id.clone())
+    let key: str = "done ${id}"
+    if !s.told_keys.contains(key) {
+        let _ = s.told_keys.insert(move key)
+        s.all_events.push(RunEvent.Done { id: id.clone(), outcome: outcome.clone() })
+    }
+}
+
+priv fn emit_once(mut s: RunStepState, key: str, event: RunEvent) {
+    if !s.told_keys.contains(key) {
+        let _ = s.told_keys.insert(key.clone())
+        s.events.push(event.clone())
+    }
+}
+
+priv fn execute_tool_now(name: str, input: std.json.Value, call_id: str, most: u64) -> CallOutcome needs { Tools } {
+    match Tools.call(name, input, call_id) {
+        ToolOutcome.Value { value } => {
+            if most > 0u64 && value.encode().len() > most {
+                CallOutcome.Error { message: "what ${name} gives back is more than ${format_kb(most)} kB" }
+            } else {
+                CallOutcome.Value { value: move value }
+            }
+        }
+        ToolOutcome.Error { message } => CallOutcome.Error { message: move message },
+    }
+}
+
+priv fn outcome_to_host(outcome: CallOutcome, name: str, is_question: bool) -> HostOutcome {
+    match outcome {
+        CallOutcome.Value { value } => HostOutcome.Value { value: value.clone() },
+        CallOutcome.Error { message } => HostOutcome.Fail { message: message.clone() },
+        CallOutcome.Declined => {
+            if is_question {
+                HostOutcome.Value { value: json_null() }
+            } else {
+                HostOutcome.Fail { message: "${name} was declined" }
+            }
+        }
+    }
+}
+
+priv fn build_ask_input_json(message: str, fields: Fields, view: Option<std.json.Value>) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = [
+        ("message", json_str(message)),
+        ("fields", ask_schema_of(fields).properties),
+    ]
+    if view is .Some(v) {
+        entries.push(("view", v.clone()))
+    }
+    json_object(entries)
+}
+
+priv fn is_valid_a2ui_view(v: std.json.Value) -> bool {
+    if json_list_items(v) is .Some(items) {
+        for i in 0..items.len() {
+            if json_get_opt(items[i], "id") is .Some(idv) && idv.as_str() == .Some("root") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Builds the single-line JS prelude exposing `ask`, `show`, and `tools` (supporting nested groups like `git.log`).
+priv fn build_talk_prelude(tool_names: Vec<str>, talk: bool) -> str {
+    let tools_obj: str = build_tools_js_object(tool_names)
+    if !talk {
+        return " const tools = ((__call) => (${tools_obj}))(${RUN_CALL_FN});"
+    }
+    " const { ask, show, tools } = ((__call, __show) => { const ask = async (message, fields, more) => await __call(\"${RUN_ASK_NAME}\", { message, fields: fields === void 0 ? {} : fields, view: more ? more.view : void 0 }, new Error(\"\").stack); const show = (...sargs) => { const data = sargs[0], more = sargs[1]; const id = __show(null, data, more ? more.view : null, new Error(\"\").stack, sargs.length > 0 && data !== void 0); return { update: (...uargs) => { const next = uargs[0]; __show(id, next, null, new Error(\"\").stack, uargs.length > 0 && next !== void 0); } }; }; return { ask, show, tools: ${tools_obj} }; })(${RUN_CALL_FN}, ${RUN_SHOW_FN});"
+}
+
+priv fn build_tools_js_object(tool_names: Vec<str>) -> str {
+    // Support both flat names ("weather") and dotted groups ("git.log").
+    let groups: std.BTreeMap<str, Vec<(str, str)>> = std.BTreeMap.new<str, Vec<(str, str)>>()
+    let flat: Vec<str> = []
+    for i in 0..tool_names.len() {
+        let full: str = tool_names[i].clone()
+        let dot_opt: Option<u64> = try full.find(".")
+        if dot_opt is .Some(dot) {
+            let prefix: str = full[0u64..dot].clone()
+            let leaf: str = full[(dot + 1u64)..full.len()].clone()
+            let cur: Vec<(str, str)> = groups.get_cloned(prefix) ?? []
+            cur.push((move leaf, move full))
+            groups.insert(move prefix, move cur)
+        } else {
+            flat.push(move full)
+        }
+    }
+    let parts: Vec<str> = []
+    for i in 0..flat.len() {
+        let n: str = flat[i].clone()
+        let q: str = std.json.encode(n)
+        parts.push("${q}: async (input) => await __call(${q}, input === void 0 ? null : input, new Error(\"\").stack)")
+    }
+    let gentries: Vec<(str, Vec<(str, str)>)> = groups.entries_cloned()
+    for i in 0..gentries.len() {
+        let gname: str = gentries[i].0.clone()
+        let members: Vec<(str, str)> = gentries[i].1.clone()
+        let mparts: Vec<str> = []
+        for j in 0..members.len() {
+            let leaf_q: str = std.json.encode(members[j].0)
+            let full_q: str = std.json.encode(members[j].1)
+            mparts.push("${leaf_q}: async (input) => await __call(${full_q}, input === void 0 ? null : input, new Error(\"\").stack)")
+        }
+        parts.push("${std.json.encode(gname)}: { ${std.text.join(mparts, ", ")} }")
+    }
+    "{ ${std.text.join(parts, ", ")} }"
+}
+
+priv fn build_talk_host_fns(opts: GeneratorOptions) -> Vec<str> {
+    let fns: Vec<str> = [HOST_BEGIN_FN, HOST_ROLL_FN, RUN_CALL_FN, RUN_SHOW_FN]
+    for i in 0..opts.host_fns.len() {
+        fns.push(opts.host_fns[i].clone())
+    }
+    let refused: std.BTreeMap<str, str> = build_refused_map(opts)
+    let rkeys: Vec<str> = refused.keys_cloned()
+    for i in 0..rkeys.len() {
+        if !vec_contains_str(fns, rkeys[i]) {
+            fns.push(rkeys[i].clone())
+        }
+    }
+    fns
+}
+
+priv fn json_obj_to_map(v: std.json.Value) -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    let entries: Vec<(str, std.json.Value)> = json_object_entries(v)
+    for i in 0..entries.len() {
+        out.insert(entries[i].0.clone(), entries[i].1.clone())
+    }
+    out
+}

@@ -1,0 +1,698 @@
+/// Option schema declarations and validation matching `src/options.ts`.
+namespace madmanscript
+
+/// Maximum number of options a program may declare.
+pub const MOST_OPTIONS: u64 = 12u64
+
+priv const MOST_CHOICES: u64 = 24u64
+priv const LONGEST_NAME: u64 = 40u64
+priv const LONGEST_CHOICE: u64 = 60u64
+priv const LONGEST_ABOUT: u64 = 200u64
+priv const OPTION_LIKE: str = "{ type: 'integer', minimum: 1, maximum: 4, default: 2 }"
+priv const OPTION_LIKE_EITHER: str = "anyOf: [{ enum: ['mixed', 'white'] }, { format: 'color' }]"
+
+/// The typed schema variant of a single option.
+pub enum OptionKind {
+    Number { minimum: f64, maximum: f64, multiple_of: Option<f64>, default: f64 },
+    Integer { minimum: i64, maximum: i64, multiple_of: Option<i64>, default: i64 },
+    Enum { choices: Vec<str>, default: str },
+    Color { default: str },
+    EnumOrColor { choices: Vec<str>, default: str },
+    Bool { default: bool },
+}
+
+/// One declared option with metadata and any host-defined extra fields.
+pub struct OptionSpec {
+    pub title: Option<str>
+    pub description: Option<str>
+    pub look: Option<str>
+    pub kind: OptionKind
+    pub extra: std.BTreeMap<str, std.json.Value>
+}
+
+/// Ordered collection of declared options for a program (at most 12).
+pub struct Options {
+    pub entries: Vec<(str, OptionSpec)>
+}
+
+/// Creates an empty `Options` collection.
+pub fn Options.empty() -> Options {
+    Options { entries: [] }
+}
+
+/// Looks up an option by name.
+pub fn Options.get(opts: Options, name: str) -> Option<OptionSpec> {
+    for i in 0..opts.entries.len() {
+        if opts.entries[i].0 == name {
+            return .Some(opts.entries[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the option names in declaration order.
+pub fn Options.names(opts: Options) -> Vec<str> {
+    [e.0.clone() for e in opts.entries]
+}
+
+/// Returns the JSON Schema type string for an `OptionSpec`.
+pub fn OptionSpec.type_name(spec: OptionSpec) -> str {
+    match spec.kind {
+        OptionKind.Number { .. } => "number",
+        OptionKind.Integer { .. } => "integer",
+        OptionKind.Enum { .. } | OptionKind.Color { .. } | OptionKind.EnumOrColor { .. } => "string",
+        OptionKind.Bool { .. } => "boolean",
+    }
+}
+
+/// Returns the default value of an `OptionSpec` as a `std.json.Value`.
+pub fn OptionSpec.default_json(spec: OptionSpec) -> std.json.Value {
+    match spec.kind {
+        OptionKind.Number { default, .. } => json_f64(default),
+        OptionKind.Integer { default, .. } => json_i64(default),
+        OptionKind.Enum { default, .. } => json_str(default),
+        OptionKind.Color { default } => json_str(default),
+        OptionKind.EnumOrColor { default, .. } => json_str(default),
+        OptionKind.Bool { default } => json_bool(default),
+    }
+}
+
+/// Serializes an `OptionSpec` back to its JSON Schema representation.
+pub fn OptionSpec.to_json(spec: OptionSpec) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    match spec.kind {
+        OptionKind.Number { minimum, maximum, multiple_of, default } => {
+            fields.push(("type", json_str("number")))
+            fields.push(("minimum", json_f64(minimum)))
+            fields.push(("maximum", json_f64(maximum)))
+            if multiple_of is .Some(m) {
+                fields.push(("multipleOf", json_f64(m)))
+            }
+            fields.push(("default", json_f64(default)))
+        }
+        OptionKind.Integer { minimum, maximum, multiple_of, default } => {
+            fields.push(("type", json_str("integer")))
+            fields.push(("minimum", json_i64(minimum)))
+            fields.push(("maximum", json_i64(maximum)))
+            if multiple_of is .Some(m) {
+                fields.push(("multipleOf", json_i64(m)))
+            }
+            fields.push(("default", json_i64(default)))
+        }
+        OptionKind.Enum { choices, default } => {
+            fields.push(("type", json_str("string")))
+            fields.push(("enum", json_list([json_str(c) for c in choices])))
+            fields.push(("default", json_str(default)))
+        }
+        OptionKind.Color { default } => {
+            fields.push(("type", json_str("string")))
+            fields.push(("format", json_str("color")))
+            fields.push(("default", json_str(default)))
+        }
+        OptionKind.EnumOrColor { choices, default } => {
+            fields.push(("type", json_str("string")))
+            let first: std.json.Value = json_object([("enum", json_list([json_str(c) for c in choices]))])
+            let second: std.json.Value = json_object([("format", json_str("color"))])
+            fields.push(("anyOf", json_list([move first, move second])))
+            fields.push(("default", json_str(default)))
+        }
+        OptionKind.Bool { default } => {
+            fields.push(("type", json_str("boolean")))
+            fields.push(("default", json_bool(default)))
+        }
+    }
+    if spec.title is .Some(t) { fields.push(("title", json_str(t))) }
+    if spec.description is .Some(d) { fields.push(("description", json_str(d))) }
+    if spec.look is .Some(l) { fields.push(("look", json_str(l))) }
+    let extras: Vec<(str, std.json.Value)> = spec.extra.entries_cloned()
+    for i in 0..extras.len() {
+        fields.push(extras[i].clone())
+    }
+    json_object(fields)
+}
+
+/// Returns the JSON Schema `{ type: "object", properties: ..., additionalProperties: false }`.
+pub fn options_schema(options: Options) -> std.json.Value {
+    let props: Vec<(str, std.json.Value)> = []
+    for i in 0..options.entries.len() {
+        props.push((options.entries[i].0.clone(), options.entries[i].1.to_json()))
+    }
+    json_object([
+        ("type", json_str("object")),
+        ("properties", json_object(props)),
+        ("additionalProperties", json_bool(false)),
+    ])
+}
+
+/// A single fault in option declarations or supplied option settings.
+pub struct OptionFault {
+    pub option: Option<str>
+    pub message: str
+    pub line: Option<u32>
+}
+
+/// Error carrying all option faults together, formatted as newline-separated lines.
+pub struct OptionsError {
+    pub message: str
+    pub line: Option<u32>
+    pub faults: Vec<OptionFault>
+}
+
+/// Builds an `OptionsError` from a non-empty list of faults.
+pub fn OptionsError.from_faults(move faults: Vec<OptionFault>) -> OptionsError {
+    let msgs: Vec<str> = [f.message.clone() for f in faults]
+    let first_line: Option<u32> = if faults.len() > 0u64 { faults[0u64].line } else { .None }
+    OptionsError {
+        message: std.text.join(msgs, "\n"),
+        line: first_line,
+        faults: move faults,
+    }
+}
+
+/// Checks whether `n` is a multiple of `of` within floating-point tolerance (`1e-12 * max(1, |n/of|)`).
+pub fn is_multiple(n: f64, of: f64) -> bool {
+    if of == 0.0 || !std.f64.is_finite(n) || !std.f64.is_finite(of) {
+        return false
+    }
+    let times: f64 = std.f64.abs(n / of)
+    let scale: f64 = if times > 1.0 { times } else { 1.0 }
+    std.f64.abs(times - std.f64.round(times)) <= 0.000000000001 * scale
+}
+
+/// Parses and validates an `export const options` value without extra host fields.
+pub fn options_in(value: Option<std.json.Value>) -> Result<Options, Vec<OptionFault>> {
+    options_in_with_fields(value, [], { _field, _val, _name, _spec, _all => .None })
+}
+
+/// Parses and validates `export const options`, allowing custom host `option_fields` with a validator.
+pub fn options_in_with_fields(
+    value: Option<std.json.Value>,
+    extra_fields: Vec<str>,
+    check_field: (str, std.json.Value, str, OptionSpec, Options) -> Option<str>,
+) -> Result<Options, Vec<OptionFault>> {
+    let raw: std.json.Value = match value {
+        .None => return .Ok(Options.empty()),
+        .Some(v) => v,
+    }
+    if !raw.is_object() {
+        return .Err([OptionFault {
+            option: .None,
+            message: "options must be like { floors: ${OPTION_LIKE} }, got ${got_value(raw)}",
+            line: .None,
+        }])
+    }
+    if json_get_opt(raw, "type") is .Some(t) && t.as_str() == .Some("object") {
+        if json_get_opt(raw, "properties") is .Some(p) && p.is_object() {
+            return .Err([OptionFault {
+                option: .None,
+                message: "options has only the options by their names, no type and properties around them: { floors: ${OPTION_LIKE} }",
+                line: .None,
+            }])
+        }
+    }
+    let entries: Vec<(str, std.json.Value)> = json_object_entries(raw)
+    if entries.len() > MOST_OPTIONS {
+        return .Err([OptionFault {
+            option: .None,
+            message: "options has ${entries.len()}, but at most ${MOST_OPTIONS} are of use: keep those that change most",
+            line: .None,
+        }])
+    }
+    let valid_entries: Vec<(str, OptionSpec)> = []
+    let base_faults: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    for i in 0..entries.len() {
+        let name: str = entries[i].0.clone()
+        let val: std.json.Value = entries[i].1.clone()
+        if !is_identifier(name, LONGEST_NAME) {
+            base_faults.insert(move name, "an option's name must be a word like floors or roofColor, of up to ${LONGEST_NAME} letters")
+            continue
+        }
+        match parse_single_option(val, extra_fields) {
+            .Ok(spec) => valid_entries.push((move name, move spec)),
+            .Err(msg) => base_faults.insert(move name, move msg),
+        }
+    }
+    let valid_opts: Options = Options { entries: move valid_entries }
+    let faults: Vec<OptionFault> = []
+    for i in 0..entries.len() {
+        let name: str = entries[i].0.clone()
+        if base_faults.get_cloned(name) is .Some(msg) {
+            faults.push(OptionFault {
+                option: .Some(name.clone()),
+                message: "option ${std.json.encode(name)}: ${msg}",
+                line: .None,
+            })
+            continue
+        }
+        if valid_opts.get(name) is .Some(spec) {
+            for fi in 0..extra_fields.len() {
+                let fname: str = extra_fields[fi].clone()
+                if spec.extra.get_cloned(fname) is .Some(fval) {
+                    if check_field(fname, fval, name, spec, valid_opts) is .Some(msg) {
+                        faults.push(OptionFault {
+                            option: .Some(name.clone()),
+                            message: "option ${std.json.encode(name)}: ${msg}",
+                            line: .None,
+                        })
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if faults.len() > 0u64 {
+        return .Err(move faults)
+    }
+    .Ok(move valid_opts)
+}
+
+/// Validates user-supplied `set` values against declared `options`, returning all faults.
+pub fn check_options(options: Options, set: std.BTreeMap<str, std.json.Value>) -> Vec<OptionFault> {
+    let names: Vec<str> = options.names()
+    let faults: Vec<OptionFault> = []
+    let given: Vec<(str, std.json.Value)> = set.entries_cloned()
+    for i in 0..given.len() {
+        let key: str = given[i].0.clone()
+        let val: std.json.Value = given[i].1.clone()
+        let spec_opt: Option<OptionSpec> = options.get(key)
+        match spec_opt {
+            .None => {
+                let none_msg: str = "has no option ${std.json.encode(key)}"
+                let suggs: Vec<str> = if key.len() <= LONGEST_NAME { closest(key, names, 1u64) } else { [] }
+                let msg: str = if suggs.len() > 0u64 {
+                    "${none_msg}; did you mean \"${suggs[0u64]}\"?"
+                } else if names.len() > 0u64 {
+                    "${none_msg}: leave it out. It has ${std.text.join(names, ", ")}"
+                } else {
+                    "${none_msg}: leave it out, it has none at all"
+                }
+                faults.push(OptionFault { option: .Some(move key), message: move msg, line: .None })
+            }
+            .Some(spec) => {
+                if option_must_be(spec.kind, val) is .Some(must) {
+                    let msg: str = "takes ${must} for ${key}, got ${got_value(val)}; without it, it is ${got_value(spec.default_json())}"
+                    faults.push(OptionFault { option: .Some(move key), message: move msg, line: .None })
+                }
+            }
+        }
+    }
+    faults
+}
+
+/// Returns a map of every declared option to its default value.
+pub fn defaults_of(options: Options) -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..options.entries.len() {
+        out.insert(options.entries[i].0.clone(), options.entries[i].1.default_json())
+    }
+    out
+}
+
+/// Validates `set` against `options` (failing with `OptionsError` if invalid) and fills defaults.
+pub fn read_options(options: Options, set: std.BTreeMap<str, std.json.Value>) -> std.BTreeMap<str, std.json.Value> fails { OptionsError } {
+    let raw_faults: Vec<OptionFault> = check_options(options, set)
+    if raw_faults.len() > 0u64 {
+        let prefixed: Vec<OptionFault> = [
+            OptionFault { option: f.option.clone(), message: "it ${f.message}", line: f.line }
+            for f in raw_faults
+        ]
+        fail OptionsError.from_faults(move prefixed)
+    }
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..options.entries.len() {
+        let name: str = options.entries[i].0.clone()
+        let val: std.json.Value = match set.get_cloned(name) {
+            .Some(v) => v,
+            .None => options.entries[i].1.default_json(),
+        }
+        out.insert(move name, move val)
+    }
+    out
+}
+
+/// Filters `values` to those keys that exist in `options` and pass validation.
+pub fn taken_options(options: Options, values: std.BTreeMap<str, std.json.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    let entries: Vec<(str, std.json.Value)> = values.entries_cloned()
+    for i in 0..entries.len() {
+        let key: str = entries[i].0.clone()
+        let val: std.json.Value = entries[i].1.clone()
+        if options.get(key) is .Some(spec) {
+            if option_must_be(spec.kind, val) is .None {
+                out.insert(move key, move val)
+            }
+        }
+    }
+    out
+}
+
+/// Applies look values to matching options (preferring own option name over `look` alias).
+pub fn heard_options(options: Options, values: std.BTreeMap<str, std.json.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..options.entries.len() {
+        let name: str = options.entries[i].0.clone()
+        let spec: OptionSpec = options.entries[i].1.clone()
+        if values.get_cloned(name) is .Some(v) && option_must_be(spec.kind, v) is .None {
+            out.insert(move name, move v)
+            continue
+        }
+        if spec.look is .Some(look_key) {
+            if values.get_cloned(look_key) is .Some(v) && option_must_be(spec.kind, v) is .None {
+                out.insert(move name, move v)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Internal option validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn option_meant(key: str) -> Option<str> {
+    match key {
+        "min" | "exclusiveMinimum" => .Some("minimum"),
+        "max" | "exclusiveMaximum" => .Some("maximum"),
+        "step" => .Some("multipleOf"),
+        "values" | "choices" | "options" => .Some("enum"),
+        "oneOf" => .Some("anyOf"),
+        "label" | "name" => .Some("title"),
+        _ => .None,
+    }
+}
+
+priv fn option_must_be(kind: OptionKind, v: std.json.Value) -> Option<str> {
+    match kind {
+        OptionKind.Bool { .. } => {
+            if v.is_bool() { .None } else { .Some("true or false") }
+        }
+        OptionKind.Number { minimum, maximum, multiple_of, .. } => {
+            let base: str = "a number from ${format_f64_clean(minimum)} to ${format_f64_clean(maximum)}"
+            let ok_range: bool = match json_as_finite_f64(v) {
+                .Some(n) => n >= minimum && n <= maximum,
+                .None => false,
+            }
+            match multiple_of {
+                .None => if ok_range { .None } else { .Some(base) },
+                .Some(m) => {
+                    let ok_mult: bool = match json_as_finite_f64(v) {
+                        .Some(n) => ok_range && is_multiple(n, m),
+                        .None => false,
+                    }
+                    if ok_mult { .None } else { .Some("${base} in steps of ${format_f64_clean(m)}") }
+                }
+            }
+        }
+        OptionKind.Integer { minimum, maximum, multiple_of, .. } => {
+            let base: str = "a whole number from ${minimum} to ${maximum}"
+            let ok_range: bool = match json_as_safe_int(v) {
+                .Some(n) => n >= minimum && n <= maximum,
+                .None => false,
+            }
+            match multiple_of {
+                .None => if ok_range { .None } else { .Some(base) },
+                .Some(m) => {
+                    let ok_mult: bool = match json_as_safe_int(v) {
+                        .Some(n) => ok_range && is_multiple(n.to_f64(), m.to_f64()),
+                        .None => false,
+                    }
+                    if ok_mult { .None } else { .Some("${base} in steps of ${m}") }
+                }
+            }
+        }
+        OptionKind.Enum { choices, .. } => {
+            if v.as_str() is .Some(s) && vec_contains_str(choices, s) {
+                return .None
+            }
+            .Some(quoted(choices))
+        }
+        OptionKind.Color { .. } => {
+            if v.as_str() is .Some(s) && is_hex_color(s) {
+                return .None
+            }
+            .Some("a color as #rrggbb, like #c8a27a")
+        }
+        OptionKind.EnumOrColor { choices, .. } => {
+            if v.as_str() is .Some(s) && (vec_contains_str(choices, s) || is_hex_color(s)) {
+                return .None
+            }
+            let parts: Vec<str> = [std.json.encode(c) for c in choices]
+            parts.push("a color as #rrggbb")
+            .Some(joined(parts))
+        }
+    }
+}
+
+priv fn wrong_choices(choices_val: std.json.Value, least: u64) -> Result<Vec<str>, str> {
+    if json_str_list(choices_val) is .Some(xs) {
+        if xs.len() >= least && xs.len() <= MOST_CHOICES {
+            let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+            let all_ok: bool = for i in 0..xs.len() {
+                let t: str = xs[i].clone()
+                if t.trim().is_empty() || char_len(t) > LONGEST_CHOICE || seen.contains(t) {
+                    break false
+                }
+                let _ = seen.insert(move t)
+            } else {
+                true
+            }
+            if all_ok {
+                return .Ok(move xs)
+            }
+        }
+    }
+    .Err("enum must be ${least} to ${MOST_CHOICES} different texts of up to ${LONGEST_CHOICE} letters")
+}
+
+priv fn parse_single_option(raw: std.json.Value, extra_fields: Vec<str>) -> Result<OptionSpec, str> {
+    if !raw.is_object() {
+        return .Err("must be like ${OPTION_LIKE}, got ${got_value(raw)}")
+    }
+    let type_opt: Option<std.json.Value> = json_get_opt(raw, "type")
+    let type_str: str = match type_opt {
+        .Some(tv) => match tv.as_str() {
+            .Some(s) => s,
+            .None => return .Err("type must be \"number\", \"integer\", \"string\" or \"boolean\", got ${got_value(tv)}"),
+        },
+        .None => return .Err("type must be \"number\", \"integer\", \"string\" or \"boolean\", got nothing"),
+    }
+    let own: Vec<str> = match type_str {
+        "number" | "integer" => ["minimum", "maximum", "multipleOf"],
+        "string" => ["enum", "format", "anyOf"],
+        "boolean" => [],
+        _ => return .Err("type must be \"number\", \"integer\", \"string\" or \"boolean\", got ${std.json.encode(type_str)}"),
+    }
+    let known: Vec<str> = ["type", "default", "title", "description", "look"]
+    for i in 0..own.len() { known.push(own[i].clone()) }
+    for i in 0..extra_fields.len() { known.push(extra_fields[i].clone()) }
+
+    let raw_keys: Vec<str> = json_object_keys(raw)
+    for i in 0..raw_keys.len() {
+        let key: str = raw_keys[i].clone()
+        if !vec_contains_str(known, key) {
+            let like_opt: Option<str> = match option_meant(key) {
+                .Some(m) => .Some(m),
+                .None => {
+                    if key.len() <= LONGEST_NAME {
+                        let cs: Vec<str> = closest(key, known, 1u64)
+                        if cs.len() > 0u64 { .Some(cs[0u64].clone()) } else { .None }
+                    } else {
+                        .None
+                    }
+                }
+            }
+            let instead: str = match like_opt {
+                .Some(l) if vec_contains_str(known, l) => "did you mean \"${l}\"?",
+                _ => "there are ${std.text.join(known, ", ")}",
+            }
+            let article: str = if type_str == "integer" { "an" } else { "a" }
+            return .Err("no field of ${article} ${type_str} is called ${std.json.encode(key)}; ${instead}")
+        }
+    }
+
+    let def_opt: Option<std.json.Value> = json_get_opt(raw, "default")
+    let kind: OptionKind = if type_str == "boolean" {
+        let placeholder: OptionKind = OptionKind.Bool { default: false }
+        match def_opt {
+            .Some(dv) => {
+                if option_must_be(placeholder, dv) is .Some(must) {
+                    return .Err("default must be ${must}, got ${got_value(dv)}: it is what counts where nobody says anything")
+                }
+                OptionKind.Bool { default: dv.as_bool() ?? false }
+            }
+            .None => return .Err("default must be true or false, got nothing: it is what counts where nobody says anything"),
+        }
+    } else if type_str == "integer" {
+        let min_v: Option<std.json.Value> = json_get_opt(raw, "minimum")
+        let max_v: Option<std.json.Value> = json_get_opt(raw, "maximum")
+        let min_i: Option<i64> = match min_v { .Some(v) => json_as_safe_int(v), .None => .None }
+        let max_i: Option<i64> = match max_v { .Some(v) => json_as_safe_int(v), .None => .None }
+        let (lo, hi): (i64, i64) = match (min_i, max_i) {
+            (.Some(a), .Some(b)) if a < b => (a, b),
+            _ => return .Err("needs a minimum and a larger maximum, each a whole number: a slider goes from one to the other"),
+        }
+        let mult_opt: Option<i64> = match json_get_opt(raw, "multipleOf") {
+            .None => .None,
+            .Some(mv) => match json_as_safe_int(mv) {
+                .Some(m) if m > 0i64 => {
+                    if !is_multiple(lo.to_f64(), m.to_f64()) || !is_multiple(hi.to_f64(), m.to_f64()) {
+                        return .Err("minimum and maximum must be multiples of ${m} too, for every value is one")
+                    }
+                    .Some(m)
+                }
+                _ => return .Err("multipleOf must be a whole number above 0, got ${got_value(mv)}"),
+            }
+        }
+        let placeholder: OptionKind = OptionKind.Integer { minimum: lo, maximum: hi, multiple_of: mult_opt, default: lo }
+        match def_opt {
+            .Some(dv) => {
+                if option_must_be(placeholder, dv) is .Some(must) {
+                    return .Err("default must be ${must}, got ${got_value(dv)}: it is what counts where nobody says anything")
+                }
+                OptionKind.Integer { minimum: lo, maximum: hi, multiple_of: mult_opt, default: json_as_safe_int(dv) ?? lo }
+            }
+            .None => {
+                let must: str = option_must_be(placeholder, json_null()) ?? "a whole number"
+                return .Err("default must be ${must}, got nothing: it is what counts where nobody says anything")
+            }
+        }
+    } else if type_str == "number" {
+        let min_v: Option<std.json.Value> = json_get_opt(raw, "minimum")
+        let max_v: Option<std.json.Value> = json_get_opt(raw, "maximum")
+        let min_f: Option<f64> = match min_v { .Some(v) => json_as_finite_f64(v), .None => .None }
+        let max_f: Option<f64> = match max_v { .Some(v) => json_as_finite_f64(v), .None => .None }
+        let (lo, hi): (f64, f64) = match (min_f, max_f) {
+            (.Some(a), .Some(b)) if a < b => (a, b),
+            _ => return .Err("needs a minimum and a larger maximum, each a number: a slider goes from one to the other"),
+        }
+        let mult_opt: Option<f64> = match json_get_opt(raw, "multipleOf") {
+            .None => .None,
+            .Some(mv) => match json_as_finite_f64(mv) {
+                .Some(m) if m > 0.0 => {
+                    if !is_multiple(lo, m) || !is_multiple(hi, m) {
+                        return .Err("minimum and maximum must be multiples of ${format_f64_clean(m)} too, for every value is one")
+                    }
+                    .Some(m)
+                }
+                _ => return .Err("multipleOf must be a number above 0, got ${got_value(mv)}"),
+            }
+        }
+        let placeholder: OptionKind = OptionKind.Number { minimum: lo, maximum: hi, multiple_of: mult_opt, default: lo }
+        match def_opt {
+            .Some(dv) => {
+                if option_must_be(placeholder, dv) is .Some(must) {
+                    return .Err("default must be ${must}, got ${got_value(dv)}: it is what counts where nobody says anything")
+                }
+                OptionKind.Number { minimum: lo, maximum: hi, multiple_of: mult_opt, default: json_as_finite_f64(dv) ?? lo }
+            }
+            .None => {
+                let must: str = option_must_be(placeholder, json_null()) ?? "a number"
+                return .Err("default must be ${must}, got nothing: it is what counts where nobody says anything")
+            }
+        }
+    } else {
+        // string: enum | format: 'color' | anyOf: [{ enum }, { format: 'color' }]
+        let enum_opt: Option<std.json.Value> = json_get_opt(raw, "enum")
+        let fmt_opt: Option<std.json.Value> = json_get_opt(raw, "format")
+        let any_opt: Option<std.json.Value> = json_get_opt(raw, "anyOf")
+        let placeholder: OptionKind = if any_opt is .Some(any_val) {
+            let err_any: str = "for texts and colors it needs ${OPTION_LIKE_EITHER}, in this order and with no enum or format beside it"
+            if enum_opt.is_some() || fmt_opt.is_some() {
+                return .Err(err_any)
+            }
+            let items: Vec<std.json.Value> = match json_list_items(any_val) {
+                .Some(xs) if xs.len() == 2u64 => xs,
+                _ => return .Err(err_any),
+            }
+            let k0: Vec<str> = json_object_keys(items[0u64])
+            let k1: Vec<str> = json_object_keys(items[1u64])
+            if !items[0u64].is_object() || !items[1u64].is_object() || k0.len() != 1u64 || k0[0u64] != "enum" || k1.len() != 1u64 || k1[0u64] != "format" {
+                return .Err(err_any)
+            }
+            let ch_val: std.json.Value = json_get_opt(items[0u64], "enum") ?? json_null()
+            let ch: Vec<str> = match wrong_choices(ch_val, 1u64) {
+                .Ok(xs) => xs,
+                .Err(e) => return .Err(e),
+            }
+            let fv: std.json.Value = json_get_opt(items[1u64], "format") ?? json_null()
+            if fv.as_str() != .Some("color") {
+                return .Err("format can only be 'color', got ${got_value(fv)}")
+            }
+            OptionKind.EnumOrColor { choices: move ch, default: "" }
+        } else {
+            if enum_opt.is_some() == fmt_opt.is_some() {
+                return .Err("needs either an enum, the texts one can choose from, or format: 'color', or for both ${OPTION_LIKE_EITHER}")
+            }
+            match fmt_opt {
+                .Some(fv) => {
+                    if fv.as_str() != .Some("color") {
+                        return .Err("format can only be 'color', got ${got_value(fv)}")
+                    }
+                    OptionKind.Color { default: "" }
+                }
+                .None => {
+                    let ev: std.json.Value = enum_opt ?? json_null()
+                    let ch: Vec<str> = match wrong_choices(ev, 2u64) {
+                        .Ok(xs) => xs,
+                        .Err(e) => return .Err(e),
+                    }
+                    OptionKind.Enum { choices: move ch, default: "" }
+                }
+            }
+        }
+        match def_opt {
+            .Some(dv) => {
+                if option_must_be(placeholder, dv) is .Some(must) {
+                    return .Err("default must be ${must}, got ${got_value(dv)}: it is what counts where nobody says anything")
+                }
+                let def_s: str = dv.as_str() ?? ""
+                match move placeholder {
+                    OptionKind.Enum { choices, .. } => OptionKind.Enum { choices: move choices, default: move def_s },
+                    OptionKind.Color { .. } => OptionKind.Color { default: move def_s },
+                    OptionKind.EnumOrColor { choices, .. } => OptionKind.EnumOrColor { choices: move choices, default: move def_s },
+                    other => move other,
+                }
+            }
+            .None => {
+                let must: str = option_must_be(placeholder, json_null()) ?? "a text"
+                return .Err("default must be ${must}, got nothing: it is what counts where nobody says anything")
+            }
+        }
+    }
+
+    let look_opt: Option<str> = match json_get_opt(raw, "look") {
+        .None => .None,
+        .Some(lv) => match lv.as_str() {
+            .Some(ls) if is_identifier(ls, LONGEST_NAME) => .Some(move ls),
+            _ => return .Err("look must be a name in the values of a look, such as wood, got ${got_value(lv)}"),
+        }
+    }
+    let title_opt: Option<str> = match json_get_opt(raw, "title") {
+        .None => .None,
+        .Some(tv) => match tv.as_str() {
+            .Some(ts) if !ts.trim().is_empty() && char_len(ts) <= LONGEST_ABOUT => .Some(move ts),
+            _ => return .Err("title must be a text of up to ${LONGEST_ABOUT} letters"),
+        }
+    }
+    let desc_opt: Option<str> = match json_get_opt(raw, "description") {
+        .None => .None,
+        .Some(dv) => match dv.as_str() {
+            .Some(ds) if !ds.trim().is_empty() && char_len(ds) <= LONGEST_ABOUT => .Some(move ds),
+            _ => return .Err("description must be a text of up to ${LONGEST_ABOUT} letters"),
+        }
+    }
+    let extra: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..extra_fields.len() {
+        let fname: str = extra_fields[i].clone()
+        if json_get_opt(raw, fname) is .Some(fv) {
+            extra.insert(move fname, move fv)
+        }
+    }
+    .Ok(OptionSpec {
+        title: title_opt,
+        description: desc_opt,
+        look: look_opt,
+        kind: move kind,
+        extra: move extra,
+    })
+}

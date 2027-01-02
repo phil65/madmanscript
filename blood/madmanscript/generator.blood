@@ -1,0 +1,595 @@
+/// Single-file program loader (`generator_of`) matching `src/generator.ts`.
+/// Strips `export` / `export default` while preserving exact line numbers, injects deterministic
+/// `Math` rounding, `localeCompare`, and `dice`, and evaluates constants and `export default function`.
+namespace madmanscript
+
+/// Error message when a file has no `export default function`.
+pub const NO_FUNCTION: str = "there is no \"export default function\": that is what is called"
+
+priv const CLOCK_REFUSED: str = "there is no clock here: the same input always gives the same"
+priv const GEN_LONGEST: u64 = 150_000u64
+priv const MAX_EXPORTS: u64 = 20u64
+
+priv const HOST_BEGIN_FN: str = "__mms_begin__"
+priv const HOST_ROLL_FN: str = "__mms_roll__"
+priv const HOST_HELP_FN: str = "__mms_help__"
+priv const HOST_DATA_VAR: str = "__mms_data__"
+priv const HOST_DICE_VAR: str = "__mms_dice__"
+
+/// Options for opening a `Generator`.
+pub struct GeneratorOptions {
+    pub clock: bool
+    pub timeout_ms: u64
+    pub max_steps: Option<u64>
+    pub most: u64
+    pub trusted: bool
+    pub host_fns: Vec<str>
+    pub during: Vec<str>
+    pub helpers: Vec<str>
+    pub yielding: Vec<str>
+    pub refuse: std.BTreeMap<str, str>
+}
+
+/// Creates default `GeneratorOptions` with `timeout_ms` and `most` result bytes.
+pub fn GeneratorOptions.new(timeout_ms: u64, most: u64) -> GeneratorOptions {
+    GeneratorOptions {
+        clock: false,
+        timeout_ms: timeout_ms,
+        max_steps: .None,
+        most: most,
+        trusted: false,
+        host_fns: [],
+        during: [],
+        helpers: [],
+        yielding: [],
+        refuse: std.BTreeMap.new<str, str>(),
+    }
+}
+
+/// Settings for a single `Generator.make` call.
+pub struct GeneratorMakeSettings {
+    pub settings: Option<std.json.Value>
+    pub more: Option<std.json.Value>
+    pub during_fns: Vec<str>
+    pub timeout_ms: Option<u64>
+}
+
+/// Creates default `GeneratorMakeSettings`.
+pub fn GeneratorMakeSettings.empty() -> GeneratorMakeSettings {
+    GeneratorMakeSettings {
+        settings: .None,
+        more: .None,
+        during_fns: [],
+        timeout_ms: .None,
+    }
+}
+
+/// Result of calling `Generator.make` (value + captured console logs).
+pub struct GeneratorResult {
+    pub value: std.json.Value
+    pub logs: Vec<str>
+}
+
+/// Parsed single-file generator ready to inspect constants and run its default function.
+pub struct Generator {
+    pub source: str
+    pub stripped_source: str
+    pub exported_constants: Vec<str>
+    pub main_name: str
+    pub options: GeneratorOptions
+    pub extra_before: str
+    pub extra_host_fns: Vec<str>
+    priv cached_globals: Vec<str>
+}
+
+/// Result of stripping `export` and `export default` from a file while preserving line numbers.
+pub struct StrippedExports {
+    pub text: str
+    pub constants: Vec<str>
+    pub main_name: Option<str>
+}
+
+/// Strips `export` and rewrites `export default` to a callable name without shifting any line numbers.
+pub fn strip_exports(source: str) -> StrippedExports fails { CodeError } {
+    let tokens: Vec<JsToken> = tokenize_js(source)
+    let n: u64 = tokens.len()
+    let constants: Vec<str> = []
+    let main_name: Option<str> = .None
+    // Collect byte-range replacements (start, end, replacement_text) preserving newlines & column alignment.
+    let edits: Vec<(u64, u64, str)> = []
+    let depth: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let tok: JsToken = tokens[i].clone()
+        if tok.kind == TOK_LBRACE || tok.kind == TOK_LPAREN || tok.kind == TOK_LBRACKET {
+            depth += 1u32
+            i += 1u64
+            continue
+        }
+        if tok.kind == TOK_RBRACE || tok.kind == TOK_RPAREN || tok.kind == TOK_RBRACKET {
+            if depth > 0u32 { depth -= 1u32 }
+            i += 1u64
+            continue
+        }
+        if depth == 0u32 && tok.kind == TOK_IDENT && tok.text == "export" {
+            if i + 1u64 < n && tokens[i + 1u64].kind == TOK_IDENT && tokens[i + 1u64].text == "default" {
+                let def_tok: JsToken = tokens[i + 1u64].clone()
+                // Replace "export" with 6 spaces
+                edits.push((tok.start, tok.end, "      "))
+                // Check if followed by `[async] function <name>`
+                let fn_name: Option<str> = match_named_function_after(tokens, i + 2u64)
+                match fn_name {
+                    .Some(fname) => {
+                        main_name = .Some(move fname)
+                        edits.push((def_tok.start, def_tok.end, "       "))
+                    }
+                    .None => {
+                        main_name = .Some("$$_")
+                        // "var $_=" is exactly 7 chars, matching "default" so column positions stay identical!
+                        edits.push((def_tok.start, def_tok.end, "var $$_="))
+                    }
+                }
+                i += 2u64
+                continue
+            }
+            if constants.len() >= MAX_EXPORTS {
+                fail CodeError {
+                    message: "it exports more than ${MAX_EXPORTS} things",
+                    line: .None,
+                    kind: ErrorKind.Read,
+                    logs: [],
+                    column: .None,
+                }
+            }
+            // Check for `export const|let|var|function|async function|class|type|interface <name>`
+            let decl_name: Option<str> = match_declared_name_after(tokens, i + 1u64)
+            match decl_name {
+                .Some(dname) => {
+                    // Only track value exports (not `export type` / `export interface`)
+                    let next_kw: str = tokens[i + 1u64].text.clone()
+                    if next_kw != "type" && next_kw != "interface" {
+                        constants.push(move dname)
+                    }
+                    edits.push((tok.start, tok.end, "      "))
+                    i += 2u64
+                    continue
+                }
+                .None => {
+                    fail CodeError {
+                        message: "write \"export\" before what it is about: export const …",
+                        line: .Some(tok.line),
+                        kind: ErrorKind.Read,
+                        logs: [],
+                        column: .None,
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let out: str = apply_byte_edits(source, edits)
+    StrippedExports {
+        text: move out,
+        constants: move constants,
+        main_name: move main_name,
+    }
+}
+
+/// Parses and prepares a single-file madmanscript `Generator`.
+pub fn generator_of(source: str, options: GeneratorOptions) -> Generator fails { CodeError } {
+    generator_extended(source, options, "", [])?
+}
+
+/// Internal constructor supporting extra prelude JS and host functions (used by `run.blood`).
+pub fn generator_extended(
+    source: str,
+    options: GeneratorOptions,
+    extra_before: str,
+    extra_host_fns: Vec<str>,
+) -> Generator fails { CodeError } {
+    if source.len() > GEN_LONGEST {
+        fail CodeError {
+            message: "it is longer than 150,000 letters",
+            line: .None,
+            kind: ErrorKind.Read,
+            logs: [],
+            column: .None,
+        }
+    }
+    let stripped: StrippedExports = strip_exports(source)?
+    let foreign: bool = !options.trusted
+    if foreign {
+        if slow_literal(stripped.text) is .Some(slow) {
+            fail CodeError {
+                message: slow.problem,
+                line: .Some(slow.line),
+                kind: ErrorKind.Read,
+                logs: [],
+                column: .None,
+            }
+        }
+        if vec_contains_str(globals_of(stripped.text), "RegExp") {
+            fail CodeError {
+                message: NO_REGEXP,
+                line: .None,
+                kind: ErrorKind.Read,
+                logs: [],
+                column: .None,
+            }
+        }
+    }
+    if check_syntax(stripped.text, true) is .Some(syn_err) {
+        fail syn_err
+    }
+    let main_name: str = match stripped.main_name {
+        .Some(m) => m,
+        .None => fail CodeError {
+            message: NO_FUNCTION,
+            line: .None,
+            kind: ErrorKind.Read,
+            logs: [],
+            column: .None,
+        },
+    }
+    let globs: Vec<str> = globals_of(stripped.text)
+    Generator {
+        source: source.clone(),
+        stripped_source: stripped.text,
+        exported_constants: stripped.constants,
+        main_name: move main_name,
+        options: options.clone(),
+        extra_before: extra_before.clone(),
+        extra_host_fns: extra_host_fns.clone(),
+        cached_globals: move globs,
+    }
+}
+
+/// Returns the 1-based line number of a constant or one of its object fields.
+pub fn Generator.line_of(g: Generator, name: str, field: Option<str>) -> Option<u32> {
+    line_of_constant(g.stripped_source, name, field)
+}
+
+/// Returns the global identifiers used by the file without local declaration.
+pub fn Generator.globals(g: Generator) -> Vec<str> {
+    g.cached_globals.clone()
+}
+
+/// Evaluates the file without calling `default` and returns the requested exported constants.
+pub fn Generator.constants(g: Generator, names: Vec<str>) -> std.BTreeMap<str, std.json.Value> needs { Host } fails { CodeError } {
+    let known: Vec<str> = []
+    for i in 0..names.len() {
+        if vec_contains_str(g.exported_constants, names[i]) {
+            known.push(names[i].clone())
+        }
+    }
+    let data_obj: std.json.Value = json_object([
+        ("asked", json_list([json_str(k) for k in known])),
+        ("input", json_null()),
+        ("settings", json_null()),
+        ("more", json_null()),
+    ])
+    let code_opts: CodeOptions = build_generator_code_options(g, .None)
+    let input: CodeInput = build_generator_code_input(g, data_obj, [])
+    let refused: std.BTreeMap<str, str> = build_refused_map(g.options)
+    let during_set: Vec<str> = g.options.during.clone()
+
+    let res: CodeResult = provide {
+        GenConstHost(refused, during_set),
+    } {
+        run_code(g.stripped_source, code_opts, input)?
+    }
+    if res.cut {
+        fail CodeError {
+            message: "${std.text.join(known, " and ")} is more than ${format_kb(g.options.most)} kB",
+            line: .None,
+            kind: ErrorKind.Run,
+            logs: res.logs,
+            column: .None,
+        }
+    }
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    let entries: Vec<(str, std.json.Value)> = json_object_entries(res.value)
+    for i in 0..entries.len() {
+        out.insert(entries[i].0.clone(), entries[i].1.clone())
+    }
+    out
+}
+
+/// Runs the file's `export default function(input, dice, set, more)` with deterministic `seed`.
+pub fn Generator.make(
+    g: Generator,
+    input_val: std.json.Value,
+    seed: str,
+    settings: GeneratorMakeSettings,
+) -> GeneratorResult needs { Host } fails { CodeError } {
+    let data_obj: std.json.Value = json_object([
+        ("asked", json_null()),
+        ("input", input_val.clone()),
+        ("settings", settings.settings.clone() ?? json_null()),
+        ("more", settings.more.clone() ?? json_null()),
+    ])
+    let code_opts: CodeOptions = build_generator_code_options(g, settings.timeout_ms)
+    let code_input: CodeInput = build_generator_code_input(g, data_obj, settings.during_fns)
+    let refused: std.BTreeMap<str, str> = build_refused_map(g.options)
+    let dice: Dice = Dice.new(seed)
+
+    let res: CodeResult = provide {
+        GenRunHost(dice, refused),
+    } {
+        run_code(g.stripped_source, code_opts, code_input)?
+    }
+    if res.cut {
+        fail CodeError {
+            message: "it gives back more than ${format_kb(g.options.most)} kB",
+            line: .None,
+            kind: ErrorKind.Run,
+            logs: res.logs,
+            column: .None,
+        }
+    }
+    GeneratorResult { value: res.value, logs: res.logs }
+}
+
+/// Runs the file's `export default function` with a custom fixed roll value (e.g., for testing).
+pub fn Generator.make_with_rolls(
+    g: Generator,
+    input_val: std.json.Value,
+    rolls: std.BTreeMap<str, f64>,
+    default_roll: f64,
+    settings: GeneratorMakeSettings,
+) -> GeneratorResult needs { Host } fails { CodeError } {
+    let data_obj: std.json.Value = json_object([
+        ("asked", json_null()),
+        ("input", input_val.clone()),
+        ("settings", settings.settings.clone() ?? json_null()),
+        ("more", settings.more.clone() ?? json_null()),
+    ])
+    let code_opts: CodeOptions = build_generator_code_options(g, settings.timeout_ms)
+    let code_input: CodeInput = build_generator_code_input(g, data_obj, settings.during_fns)
+    let refused: std.BTreeMap<str, str> = build_refused_map(g.options)
+
+    let res: CodeResult = provide {
+        GenCustomRollHost(rolls, default_roll, refused),
+    } {
+        run_code(g.stripped_source, code_opts, code_input)?
+    }
+    if res.cut {
+        fail CodeError {
+            message: "it gives back more than ${format_kb(g.options.most)} kB",
+            line: .None,
+            kind: ErrorKind.Run,
+            logs: res.logs,
+            column: .None,
+        }
+    }
+    GeneratorResult { value: res.value, logs: res.logs }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Host layers & JS prelude builders
+// ---------------------------------------------------------------------------
+
+priv layer GenConstHost(refused: std.BTreeMap<str, str>, during: Vec<str>): Host needs { Host } {
+    fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome {
+        if name == HOST_ROLL_FN {
+            return HostOutcome.Value { value: json_f64(0.0) }
+        }
+        if name == HOST_BEGIN_FN {
+            return HostOutcome.Value { value: json_null() }
+        }
+        if name == HOST_HELP_FN {
+            let helper: str = if args.len() > 0u64 { args[0u64].as_str() ?? "" } else { "" }
+            return HostOutcome.Fail {
+                message: "${helper}() is called outside of \"export default function\": only what that gives back counts",
+            }
+        }
+        if refused.get_cloned(name) is .Some(why) {
+            return HostOutcome.Fail { message: move why }
+        }
+        if vec_contains_str(during, name) {
+            return HostOutcome.Fail { message: "${name} is there only while \"export default function\" runs" }
+        }
+        Host.call(name, args)
+    }
+}
+
+priv layer GenRunHost(dice: Dice, refused: std.BTreeMap<str, str>): Host needs { Host } {
+    fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome {
+        if name == HOST_BEGIN_FN {
+            return HostOutcome.Value { value: json_null() }
+        }
+        if name == HOST_ROLL_FN {
+            let rname: str = match extract_roll_name(args) {
+                .Ok(s) => s,
+                .Err(msg) => return HostOutcome.Fail { message: move msg },
+            }
+            return HostOutcome.Value { value: json_f64(dice.roll(rname)) }
+        }
+        if refused.get_cloned(name) is .Some(why) {
+            return HostOutcome.Fail { message: move why }
+        }
+        Host.call(name, args)
+    }
+}
+
+priv layer GenCustomRollHost(rolls: std.BTreeMap<str, f64>, default_roll: f64, refused: std.BTreeMap<str, str>): Host needs { Host } {
+    fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome {
+        if name == HOST_BEGIN_FN {
+            return HostOutcome.Value { value: json_null() }
+        }
+        if name == HOST_ROLL_FN {
+            let rname: str = match extract_roll_name(args) {
+                .Ok(s) => s,
+                .Err(msg) => return HostOutcome.Fail { message: move msg },
+            }
+            let r: f64 = rolls.get_cloned(rname) ?? default_roll
+            return HostOutcome.Value { value: json_f64(r) }
+        }
+        if refused.get_cloned(name) is .Some(why) {
+            return HostOutcome.Fail { message: move why }
+        }
+        Host.call(name, args)
+    }
+}
+
+priv fn extract_roll_name(args: Vec<std.json.Value>) -> Result<str, str> {
+    if args.len() > 0u64 {
+        if args[0u64].as_str() is .Some(s) {
+            return .Ok(move s)
+        }
+        if json_as_finite_f64(args[0u64]) is .Some(n) {
+            return .Ok(format_f64_clean(n))
+        }
+    }
+    .Err("the first thing dice take is a name of its own for each decision: dice.between(\"width\", 6, 9)")
+}
+
+priv fn steady_prelude_js() -> str {
+    "const __refuse = (what) => function () { throw new Error(what) }; const __clock = \"${CLOCK_REFUSED}\"; class Date { constructor() { throw new Error(__clock) } static now() { throw new Error(__clock) } } (() => { const { round, abs } = Math; const cut = (n) => (abs(n) < 1000 ? round(n * 1e12) / 1e12 : Number(n.toPrecision(14))); for (const name of [\"sin\", \"cos\", \"tan\", \"asin\", \"acos\", \"atan\", \"atan2\", \"sinh\", \"cosh\", \"tanh\", \"asinh\", \"acosh\", \"atanh\", \"exp\", \"expm1\", \"log\", \"log2\", \"log10\", \"log1p\", \"pow\", \"cbrt\", \"hypot\"]) { const own = Math[name]; Math[name] = (...given) => cut(own(...given)); } Math.random = __refuse(\"Math.random is another number each time: take dice.between(name, from, to)\"); String.prototype.localeCompare = function (other) { const [a, b] = [String(this), String(other)]; return a < b ? -1 : a > b ? 1 : 0; }; })(); const crypto = { randomUUID: __refuse(__clock), getRandomValues: __refuse(__clock) };"
+}
+
+priv fn dice_prelude_js() -> str {
+    " const ${HOST_DICE_VAR} = (roll => ({ between: (name, from, to) => from + (to - from) * roll(name), whole: (name, from, to) => from + Math.floor(roll(name) * (to - from + 1)), pick: (name, list) => list[Math.floor(roll(name) * list.length)], chance: (name, share = 0.5) => roll(name) < share }))(${HOST_ROLL_FN});"
+}
+
+priv fn build_generator_code_options(g: Generator, timeout_override: Option<u64>) -> CodeOptions {
+    let before: str = if g.options.clock { "" } else { steady_prelude_js() }
+    before.push(dice_prelude_js())
+    before.push(g.extra_before)
+
+    let const_pairs: str = std.text.join(g.exported_constants, ", ")
+    let after: str = "if (${HOST_DATA_VAR}.asked !== null) return ((all) => Object.fromEntries(${HOST_DATA_VAR}.asked.map((name) => [name, all[name]])))({ ${const_pairs} }); if (typeof ${g.main_name} !== 'function') throw new Error('what \"export default\" stands before is no function'); ${HOST_BEGIN_FN}(); return ${g.main_name}(${HOST_DATA_VAR}.input, ${HOST_DICE_VAR}, ${HOST_DATA_VAR}.settings, ${HOST_DATA_VAR}.more)"
+
+    let opts: CodeOptions = CodeOptions.new(timeout_override ?? g.options.timeout_ms, g.options.most)
+    opts.clock = g.options.clock
+    opts.max_steps = g.options.max_steps
+    opts.foreign = !g.options.trusted
+    opts.typescript = true
+    opts.before = move before
+    opts.after = move after
+    opts
+}
+
+priv fn build_generator_code_input(g: Generator, data_obj: std.json.Value, during_fns: Vec<str>) -> CodeInput {
+    let host_fns: Vec<str> = [HOST_BEGIN_FN, HOST_ROLL_FN, HOST_HELP_FN]
+    for i in 0..g.options.host_fns.len() {
+        host_fns.push(g.options.host_fns[i].clone())
+    }
+    for i in 0..g.extra_host_fns.len() {
+        host_fns.push(g.extra_host_fns[i].clone())
+    }
+    for i in 0..during_fns.len() {
+        if vec_contains_str(g.options.during, during_fns[i]) {
+            host_fns.push(during_fns[i].clone())
+        }
+    }
+    let refused: std.BTreeMap<str, str> = build_refused_map(g.options)
+    let rkeys: Vec<str> = refused.keys_cloned()
+    for i in 0..rkeys.len() {
+        if !vec_contains_str(host_fns, rkeys[i]) {
+            host_fns.push(rkeys[i].clone())
+        }
+    }
+    let data: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    data.insert(HOST_DATA_VAR.clone(), data_obj.clone())
+    CodeInput { host_fns: move host_fns, data: move data }
+}
+
+priv fn build_refused_map(opts: GeneratorOptions) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    if !opts.clock {
+        out.insert("AbortSignal", CLOCK_REFUSED.clone())
+        out.insert("AbortController", CLOCK_REFUSED.clone())
+        out.insert("Buffer", "there is no Buffer here")
+        out.insert("require", "nothing can be loaded here: all it needs is in this file")
+    }
+    let custom: Vec<(str, str)> = opts.refuse.entries_cloned()
+    for i in 0..custom.len() {
+        out.insert(custom[i].0.clone(), custom[i].1.clone())
+    }
+    out
+}
+
+priv fn format_kb(bytes: u64) -> str {
+    let kb: f64 = bytes.to_f64() / 1000.0
+    format_f64_clean(kb)
+}
+
+priv fn match_named_function_after(tokens: Vec<JsToken>, idx: u64) -> Option<str> {
+    let i: u64 = idx
+    let n: u64 = tokens.len()
+    if i < n && tokens[i].kind == TOK_IDENT && tokens[i].text == "async" {
+        i += 1u64
+    }
+    if i < n && tokens[i].kind == TOK_IDENT && tokens[i].text == "function" {
+        i += 1u64
+        if i < n && tokens[i].kind == TOK_PUNCT && tokens[i].text == "*" {
+            i += 1u64
+        }
+        if i < n && tokens[i].kind == TOK_IDENT {
+            return .Some(tokens[i].text.clone())
+        }
+    }
+    .None
+}
+
+priv fn match_declared_name_after(tokens: Vec<JsToken>, idx: u64) -> Option<str> {
+    let i: u64 = idx
+    let n: u64 = tokens.len()
+    if i >= n || tokens[i].kind != TOK_IDENT {
+        return .None
+    }
+    let kw: str = tokens[i].text.clone()
+    if kw == "async" {
+        i += 1u64
+        if i >= n || tokens[i].kind != TOK_IDENT || tokens[i].text != "function" {
+            return .None
+        }
+        i += 1u64
+        if i < n && tokens[i].kind == TOK_PUNCT && tokens[i].text == "*" {
+            i += 1u64
+        }
+        if i < n && tokens[i].kind == TOK_IDENT {
+            return .Some(tokens[i].text.clone())
+        }
+        return .None
+    }
+    if kw == "const" || kw == "let" || kw == "var" || kw == "class" || kw == "type" || kw == "interface" {
+        if i + 1u64 < n && tokens[i + 1u64].kind == TOK_IDENT {
+            return .Some(tokens[i + 1u64].text.clone())
+        }
+        return .None
+    }
+    if kw == "function" {
+        i += 1u64
+        if i < n && tokens[i].kind == TOK_PUNCT && tokens[i].text == "*" {
+            i += 1u64
+        }
+        if i < n && tokens[i].kind == TOK_IDENT {
+            return .Some(tokens[i].text.clone())
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn apply_byte_edits(source: str, edits: Vec<(u64, u64, str)>) -> str {
+    if edits.len() == 0u64 {
+        return source.clone()
+    }
+    let out: str = ""
+    let cursor: u64 = 0u64
+    for i in 0..edits.len() {
+        let s: u64 = edits[i].0
+        let e: u64 = edits[i].1
+        if s >= cursor && e <= source.len() {
+            out.push(source[cursor..s])
+            out.push(edits[i].2)
+            cursor = e
+        }
+    }
+    if cursor < source.len() {
+        out.push(source[cursor..source.len()])
+    }
+    out
+}

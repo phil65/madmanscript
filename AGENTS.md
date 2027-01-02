@@ -11,6 +11,7 @@ bun test
 bun run typecheck && bun run lint && bun run fmt
 bun run build       # dist/ with types
 bun run test:pack   # the packed file in an empty folder
+blood/tools/check.sh # Blood 0.0.30 implementation (check, test, lint)
 ```
 
 ## Layout
@@ -30,6 +31,7 @@ bun run test:pack   # the packed file in an empty folder
   MCP is there, nothing in the core. Its README has its whole API.
 - `examples/`: a file that asks, and a front end in a terminal (`bun run example`). `examples/graph/`: a street as a graph
   (`bun examples/graph/run.ts`), the same without one (`by-hand.ts`), and what starts and workers cost (`cost.ts`).
+- `blood/`: pure-Blood (`0.0.30`, `caps: []`) port of `madmanscript` backed by `anomalyco/psychoscript`'s Blood VM (`blood/madmanscript/code.blood` is the only file referencing `ps`); verify with `blood/tools/check.sh`.
 
 ## Rules
 

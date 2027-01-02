@@ -1,0 +1,355 @@
+/// Picture handle store and contact-sheet orchestration matching `src/pictures.ts`.
+namespace madmanscript
+
+/// Maximum encoded bytes for a rendered sheet (leaves headroom for base64 within 5 MB).
+pub const MOST_PICTURE_BYTES: u64 = 3_500_000u64
+
+/// Target threshold below which painters prefer PNG over JPEG.
+pub const SMALL_PNG_BYTES: u64 = 500_000u64
+
+priv const PICTURE_MARK: str = "picture-"
+priv const MAX_RUN_PICTURES: u64 = 1000u64
+priv const MAX_RUN_PICTURE_BYTES: u64 = 100_000_000u64
+priv const MISSING_PICTURE: str = "unknown picture, made up, from another run or no longer kept. Get it from a tool in this run"
+
+/// Encoded image payload with MIME type.
+pub struct EncodedImage {
+    pub bytes: Vec<u8>
+    pub mime_type: str
+}
+
+/// Lightweight JSON-serializable picture handle exposed to programs.
+pub struct Picture {
+    pub picture: str
+    pub width: u64
+    pub height: u64
+    pub mime_type: str
+    pub first: Option<u64>
+    pub last: Option<u64>
+}
+
+/// Stored picture details returned to the host by `Pictures.get`.
+pub struct StoredPicture {
+    pub width: u64
+    pub height: u64
+    pub mime_type: str
+    pub bytes: Vec<u8>
+    pub sheet: bool
+}
+
+/// Error returned on invalid, tampered, missing, or oversized pictures.
+pub struct PictureError {
+    pub message: str
+}
+
+/// Converts a `Picture` handle to its JSON object representation.
+pub fn Picture.to_json(p: Picture) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = [
+        ("picture", json_str(p.picture)),
+        ("width", json_u64(p.width)),
+        ("height", json_u64(p.height)),
+        ("mimeType", json_str(p.mime_type)),
+    ]
+    if p.first is .Some(f) {
+        entries.push(("first", json_u64(f)))
+    }
+    if p.last is .Some(l) {
+        entries.push(("last", json_u64(l)))
+    }
+    json_object(entries)
+}
+
+/// Returns `true` when `value` is a JSON object with a `"picture"` string starting with `"picture-"`.
+pub fn is_picture(value: std.json.Value) -> bool {
+    if !value.is_object() {
+        return false
+    }
+    match json_get_opt(value, "picture") {
+        .Some(pv) => match pv.as_str() {
+            .Some(s) => s.starts_with(PICTURE_MARK),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+priv struct PictureEntry {
+    pub facts: Picture
+    pub bytes: Vec<u8>
+    pub sheet: bool
+}
+
+/// Per-run picture store keeping encoded bytes on the host while programs only see small handles.
+pub struct Pictures {
+    priv stored: std.BTreeMap<str, PictureEntry>
+    priv run_id: Option<str>
+    priv next_seq: u64
+    priv total_bytes: u64
+}
+
+/// Creates a fresh empty `Pictures` store.
+pub fn Pictures.new() -> Pictures {
+    Pictures {
+        stored: std.BTreeMap.new<str, PictureEntry>(),
+        run_id: .None,
+        next_seq: 0u64,
+        total_bytes: 0u64,
+    }
+}
+
+/// Total encoded bytes currently stored in `p`.
+pub fn Pictures.size(p: Pictures) -> u64 {
+    p.total_bytes
+}
+
+/// Binds this `Pictures` store to a run (or validates it matches a saved run identity).
+pub fn Pictures.begin(mut p: Pictures, saved: Option<str>) -> str fails { PictureError } {
+    let empty_ok: bool = saved == .Some("") && p.total_bytes == 0u64
+    if !empty_ok && p.run_id != saved {
+        fail PictureError {
+            message: "these pictures belong to another run or were lost. Keep the same Pictures with the save or start again with new Pictures",
+        }
+    }
+    match p.run_id {
+        .Some(id) => id.clone(),
+        .None => {
+            let id: str = "pictures-run-${p.next_seq + 1u64}"
+            p.run_id = .Some(id.clone())
+            id
+        }
+    }
+}
+
+/// Adds an encoded image with its dimensions to the store and returns its `Picture` handle.
+pub fn Pictures.add(mut p: Pictures, width: u64, height: u64, mime_type: str, bytes: Vec<u8>) -> Picture fails { PictureError } {
+    store_picture(mut p, width, height, mime_type, bytes, .None, .None)?
+}
+
+/// Retrieves the stored image and metadata for a JSON picture handle, verifying no fields were altered.
+pub fn Pictures.get(p: Pictures, value: std.json.Value) -> StoredPicture fails { PictureError } {
+    if !is_picture(value) {
+        fail PictureError { message: MISSING_PICTURE }
+    }
+    let id: str = match json_get_opt(value, "picture") {
+        .Some(pv) => pv.as_str() ?? "",
+        .None => "",
+    }
+    let entry: PictureEntry = match p.stored.get_cloned(id) {
+        .Some(e) => e,
+        .None => fail PictureError { message: MISSING_PICTURE },
+    }
+    let expected: std.json.Value = entry.facts.to_json()
+    let exp_entries: Vec<(str, std.json.Value)> = json_object_entries(expected)
+    let got_keys: Vec<str> = json_object_keys(value)
+    if got_keys.len() != exp_entries.len() {
+        fail PictureError { message: "picture details changed. Pass the whole picture as the tool gave it" }
+    }
+    for i in 0..exp_entries.len() {
+        let k: str = exp_entries[i].0.clone()
+        let ev: std.json.Value = exp_entries[i].1.clone()
+        if json_get_opt(value, k) != .Some(ev) {
+            fail PictureError { message: "picture details changed. Pass the whole picture as the tool gave it" }
+        }
+    }
+    StoredPicture {
+        width: entry.facts.width,
+        height: entry.facts.height,
+        mime_type: entry.facts.mime_type,
+        bytes: entry.bytes,
+        sheet: entry.sheet,
+    }
+}
+
+/// Recursively verifies every picture handle embedded anywhere inside a JSON value.
+pub fn Pictures.check(p: Pictures, value: std.json.Value) fails { PictureError } {
+    if is_picture(value) {
+        let _ = p.get(value)?
+        return
+    }
+    match value {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                p.check(items[i])?
+            }
+        }
+        std.json.Value.Object { values, .. } => {
+            for i in 0..values.len() {
+                p.check(values[i])?
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Plans and renders one or more contact sheets from picture handles using a caller-supplied `draw` function.
+pub fn Pictures.sheet(
+    mut p: Pictures,
+    handles: Vec<std.json.Value>,
+    options: SheetOptions,
+    draw: (SheetPlan, Vec<Vec<u8>>) -> EncodedImage fails E,
+) -> Vec<Picture> fails { PictureError, SheetError, E } {
+    if handles.len() == 0u64 || handles.len() > 256u64 {
+        fail PictureError { message: "give sheet a list of 1 to 256 pictures from tools" }
+    }
+    let sizes: Vec<Size> = Vec.with_capacity<Size>(handles.len())
+    let all_bytes: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(handles.len())
+    for i in 0..handles.len() {
+        let stored: StoredPicture = p.get(handles[i])?
+        sizes.push(Size { width: stored.width, height: stored.height })
+        all_bytes.push(move stored.bytes)
+    }
+    let plans: Vec<SheetPlan> = plan_sheet(sizes, options)?
+    let pages: Vec<Picture> = Vec.with_capacity<Picture>(plans.len())
+    for i in 0..plans.len() {
+        let plan: SheetPlan = plans[i].clone()
+        let encoded: EncodedImage = draw(plan, all_bytes)?
+        if encoded.bytes.len() > MOST_PICTURE_BYTES {
+            fail PictureError { message: "sheet exceeds the image byte limit. Use a smaller longest" }
+        }
+        let first_opt: Option<u64> = if plans.len() > 1u64 && plan.cells.len() > 0u64 {
+            .Some(plan.cells[0u64].index + 1u64)
+        } else {
+            .None
+        }
+        let last_opt: Option<u64> = if plans.len() > 1u64 && plan.cells.len() > 0u64 {
+            .Some(plan.cells[plan.cells.len() - 1u64].index + 1u64)
+        } else {
+            .None
+        }
+        let pic: Picture = store_picture(mut p, plan.width, plan.height, encoded.mime_type, encoded.bytes, first_opt, last_opt)?
+        pages.push(move pic)
+    }
+    pages
+}
+
+/// Shortens caption text to fit within `width` using `measure`, appending `…` without splitting combining marks.
+pub fn shorten(text: str, width: f64, measure: (str) -> f64) -> str {
+    let clean: str = normalize_caption(text)
+    if clean.is_empty() {
+        return ""
+    }
+    let clusters: Vec<str> = split_grapheme_clusters(clean)
+    let joined_all: str = std.text.join(clusters, "")
+    if joined_all == clean && measure(clean) <= width {
+        return clean
+    }
+    let low: u64 = 0u64
+    let high: u64 = clusters.len()
+    while low < high {
+        let mid: u64 = (low + high + 1u64) / 2u64
+        let cand: str = join_prefix(clusters, mid)
+        cand.push("…")
+        if measure(cand) <= width {
+            low = mid
+        } else {
+            high = mid - 1u64
+        }
+    }
+    let out: str = join_prefix(clusters, low)
+    out.push("…")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn store_picture(
+    mut p: Pictures,
+    width: u64,
+    height: u64,
+    mime_type: str,
+    bytes: Vec<u8>,
+    first: Option<u64>,
+    last: Option<u64>,
+) -> Picture fails { PictureError } {
+    if width == 0u64 || height == 0u64 || bytes.len() == 0u64 {
+        fail PictureError { message: "give a picture nonempty bytes and a positive whole width and height" }
+    }
+    if p.total_bytes + bytes.len() > MAX_RUN_PICTURE_BYTES || p.stored.len() >= MAX_RUN_PICTURES {
+        fail PictureError { message: "too many pictures for one run. Request fewer or smaller pictures" }
+    }
+    p.next_seq += 1u64
+    let id: str = "${PICTURE_MARK}${p.next_seq}"
+    let facts: Picture = Picture {
+        picture: id.clone(),
+        width: width,
+        height: height,
+        mime_type: mime_type.clone(),
+        first: first,
+        last: last,
+    }
+    let is_sheet: bool = first.is_some()
+    p.total_bytes += bytes.len()
+    p.stored.insert(move id, PictureEntry {
+        facts: facts.clone(),
+        bytes: bytes.clone(),
+        sheet: is_sheet,
+    })
+    facts
+}
+
+priv fn normalize_caption(text: str) -> str {
+    let out: str = ""
+    let in_ctrl: bool = false
+    let n: u64 = text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(text, pos)
+        let cp: u32 = dec.c
+        let is_ctrl: bool = cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32) || cp == 0x2028u32 || cp == 0x2029u32
+        if is_ctrl {
+            if !in_ctrl {
+                out.push(" ")
+                in_ctrl = true
+            }
+        } else {
+            in_ctrl = false
+            out.push(text[pos..(pos + dec.len)])
+        }
+        pos += dec.len
+    }
+    out.trim()
+}
+
+priv fn split_grapheme_clusters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = s.len()
+    let pos: u64 = 0u64
+    while pos < n && out.len() < 512u64 {
+        let dec: std.text.Decoded = std.text.decode_char(s, pos)
+        let end: u64 = pos + dec.len
+        // Group following combining marks (Mn/Mc common ranges + variation selectors + ZWJ sequences)
+        while end < n {
+            let nxt: std.text.Decoded = std.text.decode_char(s, end)
+            let cp: u32 = nxt.c
+            let is_comb: bool = (cp >= 0x0300u32 && cp <= 0x036fu32)
+                || (cp >= 0x1ab0u32 && cp <= 0x1affu32)
+                || (cp >= 0x1dc0u32 && cp <= 0x1dffu32)
+                || (cp >= 0x20d0u32 && cp <= 0x20ffu32)
+                || (cp >= 0xfe00u32 && cp <= 0xfe0fu32)
+                || (cp >= 0xfe20u32 && cp <= 0xfe2fu32)
+            if is_comb && (end + nxt.len - pos) <= 32u64 {
+                end += nxt.len
+            } else {
+                break
+            }
+        }
+        let seg: str = s[pos..end].clone()
+        if seg.len() > 32u64 {
+            break
+        }
+        out.push(move seg)
+        pos = end
+    }
+    out
+}
+
+priv fn join_prefix(xs: Vec<str>, count: u64) -> str {
+    let out: str = ""
+    let lim: u64 = if count < xs.len() { count } else { xs.len() }
+    for i in 0..lim {
+        out.push(xs[i])
+    }
+    out
+}

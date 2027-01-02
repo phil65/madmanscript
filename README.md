@@ -444,6 +444,8 @@ too. Options that a file declares go through `optionsIn` and `valuesOf`.
 [psychoscript](https://github.com/anomalyco/psychoscript) runs the programs. Only `src/code.ts` knows it and none of its
 types are in the API, so another interpreter could take its place. Why things are as they are: [docs/design.md](docs/design.md).
 
+A pure-Blood (`0.0.30`, `caps: []`) implementation using `psychoscript`'s Blood VM lives under `blood/`; run `blood/tools/check.sh` to check, test, and lint it.
+
 ## Not there yet
 
 - Trials in the repository, not in the package: [files joined to a graph](docs/graph.md), [questions as A2UI

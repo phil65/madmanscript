@@ -1,0 +1,894 @@
+/// Sandboxed JS/TS code execution backed by PsychoScript's pure-Blood ECMAScript VM.
+///
+/// This is the ONLY file in `madmanscript` that references `ps` (`psychoscript`),
+/// and nothing of `ps` leaks into public types or signatures.
+namespace madmanscript
+
+/// Classification of a `CodeError`.
+@derive(Copy, std.Eq)
+pub enum ErrorKind {
+    /// The source could not be read/parsed or violated static checks before running.
+    Read,
+    /// The program threw or failed during execution.
+    Run,
+    /// The program exceeded its step or timeout budget.
+    Endless,
+    /// A saved run cannot be resumed because the host or source changed.
+    Outdated,
+}
+
+/// Error produced when reading, checking, or running a madmanscript program.
+@derive(std.Eq)
+pub struct CodeError {
+    pub message: str
+    pub line: Option<u32>
+    pub kind: ErrorKind
+    pub logs: Vec<str>
+    pub column: Option<u32>
+}
+
+/// Options controlling how a piece of code is checked and executed.
+pub struct CodeOptions {
+    pub clock: bool
+    pub talk: bool
+    pub timeout_ms: u64
+    pub max_steps: Option<u64>
+    pub max_heap_bytes: Option<u64>
+    pub most: u64
+    pub foreign: bool
+    pub typescript: bool
+    pub before: str
+    pub after: str
+}
+
+/// Creates default `CodeOptions` with the given timeout (ms) and max result bytes (`most`).
+pub fn CodeOptions.new(timeout_ms: u64, most: u64) -> CodeOptions {
+    CodeOptions {
+        clock: false,
+        talk: true,
+        timeout_ms: timeout_ms,
+        max_steps: .None,
+        max_heap_bytes: .None,
+        most: most,
+        foreign: false,
+        typescript: false,
+        before: "",
+        after: "",
+    }
+}
+
+/// Result of executing a code snippet.
+pub struct CodeResult {
+    pub value: std.json.Value
+    pub cut: bool
+    pub logs: Vec<str>
+}
+
+/// Outcome returned by a host function invoked from inside the JS VM.
+pub enum HostOutcome {
+    Value { value: std.json.Value },
+    Fail { message: str },
+    Interrupt,
+}
+
+/// Host function dispatch service used by `run_code`.
+pub service Host {
+    fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome
+}
+
+/// Default empty host that rejects any unknown host function call.
+pub layer NoHost: Host {
+    fn call(name: str, _args: Vec<std.json.Value>) -> HostOutcome {
+        HostOutcome.Fail { message: "unknown host function '${name}'" }
+    }
+}
+
+/// Inputs passed into a single `run_code` invocation.
+pub struct CodeInput {
+    pub host_fns: Vec<str>
+    pub data: std.BTreeMap<str, std.json.Value>
+}
+
+/// Creates an empty `CodeInput`.
+pub fn CodeInput.empty() -> CodeInput {
+    CodeInput { host_fns: [], data: std.BTreeMap.new<str, std.json.Value>() }
+}
+
+/// Creates a catchable `HostOutcome.Fail` matching `fail(message)` in TypeScript.
+pub fn fail_host(message: str) -> HostOutcome {
+    HostOutcome.Fail { message: message.clone() }
+}
+
+/// Error message used when a program tries to call `RegExp(...)`.
+pub const NO_REGEXP: str = "there is no RegExp here: write the expression between slashes"
+
+priv const REGEX_CHECK_FN: str = "__madmanscript_check_regex__"
+
+priv layer BridgeHost(foreign: bool): ps.Host needs { Host } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if foreign && name == "RegExp" {
+            return ps.Return.Fail { failure: ps.failure("Refused", NO_REGEXP) }
+        }
+        if foreign && name == REGEX_CHECK_FN {
+            let pat: str = if args.len() > 0u64 { ps_value_to_str(args[0u64]) } else { "" }
+            let flg: str = if args.len() > 1u64 { ps_value_to_str(args[1u64]) } else { "" }
+            let slen: u64 = if args.len() > 2u64 { ps_value_to_u64(args[2u64]) } else { 0u64 }
+            if too_slow(pat, flg, slen) is .Some(prob) {
+                return ps.Return.Fail { failure: ps.failure("Refused", prob) }
+            }
+            return ps.Return.Value { value: ps.Value.Undefined }
+        }
+        let jargs: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(args.len())
+        for i in 0..args.len() {
+            jargs.push(ps_to_json(args[i]))
+        }
+        match Host.call(name, jargs) {
+            HostOutcome.Value { value } => ps.Return.Value { value: json_to_ps(value) },
+            HostOutcome.Fail { message } => ps.Return.Fail { failure: ps.failure("Refused", message) },
+            HostOutcome.Interrupt => ps.Return.Interrupt,
+        }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "no resolver for '${ns}'") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "Cannot import '${name}': nothing can be loaded here") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { ps.FetchResponse.Unhandled }
+}
+
+/// Checks whether `source` parses cleanly under PsychoScript without executing it.
+pub fn check_syntax(source: str, typescript: bool) -> Option<CodeError> {
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.typescript = typescript
+    spec.limits.max_source_bytes = .Some(200_000u64)
+    spec.limits.max_steps = .Some(100u64)
+    // Parse-only check: wrap in an unused function body so code is never executed.
+    let wrapped: str = "function __syntax_check__() {\n${source}\n}\nreturn null;"
+    let out: ps.Outcome = provide { ps.NoHost, ps.InternalSecrets, std.sys.Clock.Fixed } {
+        ps.run_pure(spec, ps.Script { name: "<program>", code: wrapped })
+    }
+    match out.result {
+        ps.RunResult.Done { .. } => .None,
+        ps.RunResult.Failed { error } => {
+            let line: Option<u32> = if error.located && error.line > 1u32 {
+                .Some(error.line - 1u32)
+            } else {
+                .None
+            }
+            let col: Option<u32> = if error.located { .Some(error.column) } else { .None }
+            .Some(CodeError {
+                message: clean_error_message(error.message),
+                line: line,
+                kind: ErrorKind.Read,
+                logs: [],
+                column: col,
+            })
+        }
+    }
+}
+
+/// Executes `source` in PsychoScript's pure-Blood VM with deterministic limits and host callbacks.
+pub fn run_code(source: str, options: CodeOptions, input: CodeInput) -> CodeResult needs { Host } fails { CodeError } {
+    let source_lines: u32 = count_lines(source)
+    if options.foreign {
+        if slow_literal(source) is .Some(slow) {
+            fail CodeError {
+                message: slow.problem,
+                line: .Some(slow.line),
+                kind: ErrorKind.Read,
+                logs: [],
+                column: .None,
+            }
+        }
+        if vec_contains_str(globals_of(source), "RegExp") {
+            fail CodeError {
+                message: NO_REGEXP,
+                line: .None,
+                kind: ErrorKind.Read,
+                logs: [],
+                column: .None,
+            }
+        }
+    }
+
+    let before_str: str = ""
+    if options.foreign {
+        before_str.push(regex_guard_js(REGEX_CHECK_FN))
+    }
+    before_str.push(options.before)
+    let before_len: u64 = before_str.len()
+
+    let full_code: str = before_str.clone()
+    full_code.push(source)
+    if !options.after.is_empty() {
+        full_code.push("\n;")
+        full_code.push(options.after)
+    }
+
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.typescript = options.typescript
+    spec.mode = if options.clock {
+        ps.Mode.World
+    } else {
+        ps.Mode.Plan {
+            no_clock: "there is no clock here: the same input always gives the same",
+            no_random: "Math.random is another number each time: take dice.between(name, from, to)",
+        }
+    }
+
+    // Derive deterministic step budget from timeout_ms when max_steps is omitted,
+    // so infinite loops always terminate deterministically under pure Clock.Fixed.
+    let step_budget: u64 = match options.max_steps {
+        .Some(s) => s,
+        .None => {
+            let ms: u64 = if options.timeout_ms == 0u64 { 1u64 } else { options.timeout_ms }
+            let derived: u64 = ms * 2000u64
+            if derived < 50_000u64 { 50_000u64 } else { derived }
+        }
+    }
+    spec.limits.max_steps = .Some(step_budget)
+    spec.limits.max_source_bytes = .Some(300_000u64)
+    if options.max_heap_bytes is .Some(hb) {
+        spec.limits.max_heap_bytes = .Some(hb)
+    }
+    if options.most > 0u64 {
+        spec.limits.max_output_bytes = .Some(options.most)
+    }
+
+    // Register data bindings first.
+    let data_entries: Vec<(str, std.json.Value)> = input.data.entries_cloned()
+    for i in 0..data_entries.len() {
+        let entry: (str, std.json.Value) = data_entries[i].clone()
+        spec.bindings.push(ps.Global.Value {
+            name: entry.0,
+            value: json_to_ps(entry.1),
+        })
+    }
+
+    // Register host functions.
+    for i in 0..input.host_fns.len() {
+        spec.globals.push(ps.Global.HostFn { name: input.host_fns[i].clone() })
+    }
+    if options.foreign {
+        spec.globals.push(ps.Global.HostFn { name: "RegExp" })
+        spec.globals.push(ps.Global.HostFn { name: REGEX_CHECK_FN })
+    }
+
+    let out: ps.Outcome = provide {
+        BridgeHost(options.foreign),
+        ps.InternalSecrets,
+        std.sys.Clock.Fixed,
+    } {
+        ps.run_pure(spec, ps.Script { name: "<program>", code: full_code })
+    }
+
+    match out.result {
+        ps.RunResult.Done { value } => {
+            let jval: std.json.Value = ps_to_json(value)
+            let encoded: str = jval.encode()
+            let cut: bool = options.most > 0u64 && encoded.len() > options.most
+            CodeResult { value: move jval, cut: cut, logs: out.logs }
+        }
+        ps.RunResult.Failed { error } => {
+            let kind: ErrorKind = map_ps_error_kind(error.kind)
+            let own_line: Option<u32> = resolve_error_line(error, before_len, source_lines)
+            let col: Option<u32> = if kind == ErrorKind.Read && error.located {
+                .Some(error.column)
+            } else {
+                .None
+            }
+            fail CodeError {
+                message: clean_error_message(error.message),
+                line: own_line,
+                kind: kind,
+                logs: out.logs,
+                column: col,
+            }
+        }
+    }
+}
+
+/// Finds the first line of the program itself inside a JS stack trace string.
+pub fn line_in_stack(stack: str, before_len: u64, lines: u32) -> Option<u32> {
+    let stack_lines: Vec<str> = stack.lines()
+    for i in 0..stack_lines.len() {
+        let ln: str = stack_lines[i]
+        if parse_stack_frame_loc(ln) is .Some(loc) {
+            let line_no: u32 = loc.0
+            let col_no: u64 = loc.1
+            if line_no > 1u32 || col_no > before_len {
+                if line_no >= 1u32 && line_no <= lines {
+                    return .Some(line_no)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Finds the 1-based line number of a top-level constant `export const <name> = ...`
+/// or of one of its object literal fields `<field>:` in `source`.
+pub fn line_of_constant(source: str, name: str, field: Option<str>) -> Option<u32> {
+    let tokens: Vec<JsToken> = tokenize_js(source)
+    let n: u64 = tokens.len()
+    let i: u64 = 0u64
+    let depth: u32 = 0u32
+    while i < n {
+        let tok: JsToken = tokens[i].clone()
+        if tok.kind == TOK_LBRACE || tok.kind == TOK_LPAREN || tok.kind == TOK_LBRACKET {
+            depth += 1u32
+            i += 1u64
+            continue
+        }
+        if tok.kind == TOK_RBRACE || tok.kind == TOK_RPAREN || tok.kind == TOK_RBRACKET {
+            if depth > 0u32 { depth -= 1u32 }
+            i += 1u64
+            continue
+        }
+        if depth == 0u32 && tok.kind == TOK_IDENT && (tok.text == "const" || tok.text == "let" || tok.text == "var") {
+            let decl_line: u32 = tok.line
+            if i + 1u64 < n && tokens[i + 1u64].kind == TOK_IDENT && tokens[i + 1u64].text == name {
+                // Skip optional TS type annotation up to '=' at depth 0
+                let j: u64 = i + 2u64
+                let tdepth: u32 = 0u32
+                while j < n {
+                    let t: JsToken = tokens[j].clone()
+                    if t.kind == TOK_LBRACE || t.kind == TOK_LPAREN || t.kind == TOK_LBRACKET {
+                        tdepth += 1u32
+                    } else if t.kind == TOK_RBRACE || t.kind == TOK_RPAREN || t.kind == TOK_RBRACKET {
+                        if tdepth > 0u32 { tdepth -= 1u32 }
+                    } else if tdepth == 0u32 && t.kind == TOK_PUNCT && t.text == "=" {
+                        j += 1u64
+                        break
+                    }
+                    j += 1u64
+                }
+                if field is .Some(want_field) {
+                    if j < n && tokens[j].kind == TOK_LBRACE {
+                        let k: u64 = j + 1u64
+                        let odepth: u32 = 1u32
+                        while k < n && odepth > 0u32 {
+                            let cur: JsToken = tokens[k].clone()
+                            if cur.kind == TOK_LBRACE || cur.kind == TOK_LPAREN || cur.kind == TOK_LBRACKET {
+                                odepth += 1u32
+                                k += 1u64
+                                continue
+                            }
+                            if cur.kind == TOK_RBRACE || cur.kind == TOK_RPAREN || cur.kind == TOK_RBRACKET {
+                                odepth -= 1u32
+                                k += 1u64
+                                continue
+                            }
+                            if odepth == 1u32 && (cur.kind == TOK_IDENT || cur.kind == TOK_STR) {
+                                let key_text: str = if cur.kind == TOK_STR { unquote_js_str(cur.text) } else { cur.text.clone() }
+                                if key_text == want_field && k + 1u64 < n {
+                                    let nxt: JsToken = tokens[k + 1u64].clone()
+                                    if (nxt.kind == TOK_PUNCT && (nxt.text == ":" || nxt.text == ",")) || nxt.kind == TOK_RBRACE {
+                                        return .Some(cur.line)
+                                    }
+                                }
+                            }
+                            k += 1u64
+                        }
+                    }
+                }
+                return .Some(decl_line)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Scans `source` and returns identifiers referenced without a local declaration.
+pub fn globals_of(source: str) -> Vec<str> {
+    let tokens: Vec<JsToken> = tokenize_js(source)
+    let declared: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let n: u64 = tokens.len()
+    // First pass: collect locally declared identifiers (const/let/var/function/class/params/catch).
+    let i: u64 = 0u64
+    while i < n {
+        let tok: JsToken = tokens[i].clone()
+        if tok.kind == TOK_IDENT {
+            if tok.text == "const" || tok.text == "let" || tok.text == "var" || tok.text == "function" || tok.text == "class" || tok.text == "interface" || tok.text == "type" {
+                let j: u64 = i + 1u64
+                if j < n && tokens[j].kind == TOK_PUNCT && tokens[j].text == "*" {
+                    j += 1u64
+                }
+                if j < n && tokens[j].kind == TOK_IDENT {
+                    let _ = declared.insert(tokens[j].text.clone())
+                } else if j < n && (tokens[j].kind == TOK_LBRACE || tokens[j].kind == TOK_LBRACKET) {
+                    collect_binding_idents(tokens, j, mut declared)
+                }
+            } else if tok.text == "catch" && i + 2u64 < n && tokens[i + 1u64].kind == TOK_LPAREN && tokens[i + 2u64].kind == TOK_IDENT {
+                let _ = declared.insert(tokens[i + 2u64].text.clone())
+            }
+        }
+        // Collect simple function / arrow parameters: `(a, b) =>` or `function f(a, b)`
+        if tok.kind == TOK_LPAREN {
+            let close_idx: Option<u64> = find_matching_paren(tokens, i)
+            if close_idx is .Some(ci) {
+                let is_arrow: bool = ci + 1u64 < n && tokens[ci + 1u64].kind == TOK_PUNCT && tokens[ci + 1u64].text == "=>"
+                let is_fn_params: bool = (i >= 1u64 && tokens[i - 1u64].kind == TOK_IDENT && tokens[i - 1u64].text == "function")
+                    || (i >= 2u64 && tokens[i - 2u64].kind == TOK_IDENT && tokens[i - 2u64].text == "function")
+                if is_arrow || is_fn_params {
+                    collect_param_idents(tokens, i + 1u64, ci, mut declared)
+                }
+            }
+        }
+        if tok.kind == TOK_IDENT && i + 1u64 < n && tokens[i + 1u64].kind == TOK_PUNCT && tokens[i + 1u64].text == "=>" {
+            let _ = declared.insert(tok.text.clone())
+        }
+        i += 1u64
+    }
+
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let out: Vec<str> = []
+    for k in 0..n {
+        let tok: JsToken = tokens[k].clone()
+        if tok.kind != TOK_IDENT {
+            continue
+        }
+        if is_js_keyword(tok.text) || declared.contains(tok.text) || seen.contains(tok.text) {
+            continue
+        }
+        // Skip member access `.foo`
+        if k > 0u64 && tokens[k - 1u64].kind == TOK_PUNCT && (tokens[k - 1u64].text == "." || tokens[k - 1u64].text == "?.") {
+            continue
+        }
+        // Skip object literal key `foo:`
+        if k + 1u64 < n && tokens[k + 1u64].kind == TOK_PUNCT && tokens[k + 1u64].text == ":" {
+            if k == 0u64 || !(tokens[k - 1u64].kind == TOK_PUNCT && tokens[k - 1u64].text == "?") {
+                continue
+            }
+        }
+        let _ = seen.insert(tok.text.clone())
+        out.push(tok.text)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Conversion: std.json.Value <-> ps.Value (private to code.blood)
+// ---------------------------------------------------------------------------
+
+priv fn json_to_ps(v: std.json.Value) -> ps.Value {
+    match v {
+        std.json.Value.Null => ps.Value.Null,
+        std.json.Value.Bool { value } => ps.Value.Bool { value: value },
+        std.json.Value.Number { value } => {
+            let n: f64 = std.num.parse_f64(value.text) ?? 0.0
+            ps.Value.Number { value: n }
+        }
+        std.json.Value.Str { value } => ps.Value.Str { value: value.clone(), utf16: [] },
+        std.json.Value.List { items } => {
+            let out: Vec<ps.Value> = Vec.with_capacity<ps.Value>(items.len())
+            for i in 0..items.len() {
+                out.push(json_to_ps(items[i]))
+            }
+            ps.Value.Array { items: move out }
+        }
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: Vec<str> = Vec.with_capacity<str>(n)
+            let vs: Vec<ps.Value> = Vec.with_capacity<ps.Value>(n)
+            for i in 0..n {
+                ks.push(keys[i].clone())
+                vs.push(json_to_ps(values[i]))
+            }
+            ps.Value.Object { keys: move ks, values: move vs }
+        }
+    }
+}
+
+priv fn ps_to_json(v: ps.Value) -> std.json.Value {
+    match v {
+        ps.Value.Undefined | ps.Value.Null | ps.Value.Hole | ps.Value.Function => std.json.Value.Null,
+        ps.Value.Bool { value } => std.json.Value.Bool { value: value },
+        ps.Value.Number { value } => json_f64(value),
+        ps.Value.Str { value, .. } => std.json.Value.Str { value: value.clone() },
+        ps.Value.Array { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+            for i in 0..items.len() {
+                out.push(ps_to_json(items[i]))
+            }
+            std.json.Value.List { items: out.items }
+        }
+        ps.Value.Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let ks: Vec<str> = Vec.with_capacity<str>(n)
+            let vs: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+            for i in 0..n {
+                // Skip undefined properties to match JSON.stringify semantics.
+                if values[i] is ps.Value.Undefined {
+                    continue
+                }
+                ks.push(keys[i].clone())
+                vs.push(ps_to_json(values[i]))
+            }
+            std.json.Value.Object { keys: ks.items, values: vs.items }
+        }
+        ps.Value.Map { .. } | ps.Value.Set { .. } => json_object([]),
+        ps.Value.Labeled { value, .. } => ps_to_json(value),
+        ps.Value.Error { message, .. } => std.json.Value.Str { value: message.clone() },
+        ps.Value.Bytes { data } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(data.len())
+            for i in 0..data.len() {
+                out.push(json_u64(data[i].to_u64()))
+            }
+            std.json.Value.List { items: out.items }
+        }
+    }
+}
+
+priv fn ps_value_to_str(v: ps.Value) -> str {
+    match v {
+        ps.Value.Str { value, .. } => value.clone(),
+        ps.Value.Number { value } => format_f64_clean(value),
+        ps.Value.Bool { value } => if value { "true" } else { "false" },
+        ps.Value.Null => "null",
+        ps.Value.Undefined => "undefined",
+        ps.Value.Labeled { value, .. } => ps_value_to_str(value),
+        _ => "",
+    }
+}
+
+priv fn ps_value_to_u64(v: ps.Value) -> u64 {
+    match v {
+        ps.Value.Number { value } => if value > 0.0 && std.f64.is_finite(value) { value.to_u64() } else { 0u64 },
+        ps.Value.Labeled { value, .. } => ps_value_to_u64(value),
+        _ => 0u64,
+    }
+}
+
+priv fn map_ps_error_kind(kind: str) -> ErrorKind {
+    match kind {
+        "ParseError" | "UnsupportedSyntax" => ErrorKind.Read,
+        "TimeoutExceeded" | "SliceExceeded" | "StepExceeded" => ErrorKind.Endless,
+        _ => ErrorKind.Run,
+    }
+}
+
+priv fn resolve_error_line(err: ps.RunError, before_len: u64, source_lines: u32) -> Option<u32> {
+    if line_in_stack(err.message, before_len, source_lines) is .Some(ln) {
+        return .Some(ln)
+    }
+    if err.located {
+        let is_own: bool = err.line > 1u32 || err.column.to_u64() > before_len
+        if is_own && err.line >= 1u32 && err.line <= source_lines {
+            return .Some(err.line)
+        }
+    }
+    .None
+}
+
+priv fn clean_error_message(msg: str) -> str {
+    let lines: Vec<str> = msg.lines()
+    let kept: Vec<str> = []
+    for i in 0..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if trimmed.starts_with("at ") {
+            continue
+        }
+        kept.push(lines[i].clone())
+    }
+    let joined_msg: str = std.text.join(kept, "\n")
+    if joined_msg.starts_with("Error: ") {
+        return joined_msg[7u64..joined_msg.len()].clone()
+    }
+    joined_msg
+}
+
+priv fn parse_stack_frame_loc(ln: str) -> Option<(u32, u64)> {
+    let trimmed: str = ln.trim()
+    if !trimmed.starts_with("at ") {
+        return .None
+    }
+    let marker: str = "<program>:"
+    let pos: u64 = trimmed.find(marker) ?? return .None
+    let rest: str = trimmed[(pos + marker.len())..trimmed.len()].clone()
+    let stripped: str = if rest.ends_with(")") { rest[0u64..(rest.len() - 1u64)].clone() } else { rest }
+    let colon: u64 = stripped.find(":") ?? return .None
+    let line_part: str = stripped[0u64..colon].clone()
+    let col_part: str = stripped[(colon + 1u64)..stripped.len()].clone()
+    let line_u64: u64 = std.num.parse_u64(line_part) ?? return .None
+    let col_u64: u64 = std.num.parse_u64(col_part) ?? return .None
+    .Some((line_u64.to_u32(), col_u64))
+}
+
+priv fn count_lines(s: str) -> u32 {
+    let c: u32 = 1u32
+    for i in 0..s.len() {
+        if s.byte(i) == 0x0au8 {
+            c += 1u32
+        }
+    }
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight JS/TS lexer shared by `code.blood` & `generator.blood`
+// ---------------------------------------------------------------------------
+
+priv const TOK_IDENT: u8 = 1u8
+priv const TOK_STR: u8 = 2u8
+priv const TOK_NUM: u8 = 3u8
+priv const TOK_LBRACE: u8 = 4u8
+priv const TOK_RBRACE: u8 = 5u8
+priv const TOK_LPAREN: u8 = 6u8
+priv const TOK_RPAREN: u8 = 7u8
+priv const TOK_LBRACKET: u8 = 8u8
+priv const TOK_RBRACKET: u8 = 9u8
+priv const TOK_PUNCT: u8 = 10u8
+
+priv struct JsToken {
+    pub kind: u8
+    pub text: str
+    pub start: u64
+    pub end: u64
+    pub line: u32
+}
+
+priv fn tokenize_js(source: str) -> Vec<JsToken> {
+    let out: Vec<JsToken> = []
+    let n: u64 = source.len()
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let expect_regex: bool = true
+    while i < n {
+        let b: u8 = source.byte(i)
+        if b == 0x0au8 {
+            line += 1u32
+            i += 1u64
+            continue
+        }
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0du8 {
+            i += 1u64
+            continue
+        }
+        // Line comment
+        if b == 0x2fu8 && i + 1u64 < n && source.byte(i + 1u64) == 0x2fu8 {
+            i += 2u64
+            while i < n && source.byte(i) != 0x0au8 {
+                i += 1u64
+            }
+            continue
+        }
+        // Block comment
+        if b == 0x2fu8 && i + 1u64 < n && source.byte(i + 1u64) == 0x2au8 {
+            i += 2u64
+            while i + 1u64 < n {
+                if source.byte(i) == 0x0au8 { line += 1u32 }
+                if source.byte(i) == 0x2au8 && source.byte(i + 1u64) == 0x2fu8 {
+                    i += 2u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        // String literal
+        if b == 0x27u8 || b == 0x22u8 {
+            let start: u64 = i
+            let start_line: u32 = line
+            let quote: u8 = b
+            i += 1u64
+            while i < n {
+                let c: u8 = source.byte(i)
+                if c == 0x5cu8 {
+                    i += if i + 2u64 <= n { 2u64 } else { 1u64 }
+                    continue
+                }
+                if c == 0x0au8 { line += 1u32 }
+                i += 1u64
+                if c == quote { break }
+            }
+            out.push(JsToken { kind: TOK_STR, text: source[start..i].clone(), start: start, end: i, line: start_line })
+            expect_regex = false
+            continue
+        }
+        // Template literal
+        if b == 0x60u8 {
+            let start: u64 = i
+            let start_line: u32 = line
+            let skipped: (u64, u32) = skip_template_literal(source, i, line)
+            i = skipped.0
+            line = skipped.1
+            out.push(JsToken { kind: TOK_STR, text: source[start..i].clone(), start: start, end: i, line: start_line })
+            expect_regex = false
+            continue
+        }
+        // Regex literal
+        if b == 0x2fu8 && expect_regex {
+            let start: u64 = i
+            let start_line: u32 = line
+            let j: u64 = i + 1u64
+            let in_class: bool = false
+            let closed: bool = false
+            while j < n {
+                let c: u8 = source.byte(j)
+                if c == 0x0au8 || c == 0x0du8 { break }
+                if c == 0x5cu8 {
+                    j += if j + 2u64 <= n { 2u64 } else { 1u64 }
+                    continue
+                }
+                if c == 0x5bu8 { in_class = true }
+                else if c == 0x5du8 { in_class = false }
+                else if c == 0x2fu8 && !in_class { closed = true; break }
+                j += 1u64
+            }
+            if closed {
+                let fend: u64 = j + 1u64
+                while fend < n && is_ascii_alpha(source.byte(fend)) { fend += 1u64 }
+                out.push(JsToken { kind: TOK_STR, text: source[start..fend].clone(), start: start, end: fend, line: start_line })
+                i = fend
+                expect_regex = false
+                continue
+            }
+        }
+        // Identifier (ASCII or UTF-8 non-ASCII letters)
+        if is_ascii_alpha(b) || b == 0x5fu8 || b == 0x24u8 || b >= 0x80u8 {
+            let start: u64 = i
+            let start_line: u32 = line
+            while i < n {
+                let c: u8 = source.byte(i)
+                if is_ascii_word(c) || c == 0x24u8 || c >= 0x80u8 {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            let txt: str = source[start..i].clone()
+            expect_regex = is_regex_preceding_keyword(txt)
+            out.push(JsToken { kind: TOK_IDENT, text: move txt, start: start, end: i, line: start_line })
+            continue
+        }
+        // Number
+        if is_ascii_digit(b) {
+            let start: u64 = i
+            let start_line: u32 = line
+            while i < n && (is_ascii_word(source.byte(i)) || source.byte(i) == 0x2eu8) {
+                i += 1u64
+            }
+            out.push(JsToken { kind: TOK_NUM, text: source[start..i].clone(), start: start, end: i, line: start_line })
+            expect_regex = false
+            continue
+        }
+        // Delimiters
+        if b == 0x7bu8 {
+            out.push(JsToken { kind: TOK_LBRACE, text: "{", start: i, end: i + 1u64, line: line })
+            expect_regex = true
+            i += 1u64
+            continue
+        }
+        if b == 0x7du8 {
+            out.push(JsToken { kind: TOK_RBRACE, text: "}", start: i, end: i + 1u64, line: line })
+            expect_regex = true
+            i += 1u64
+            continue
+        }
+        if b == 0x28u8 {
+            out.push(JsToken { kind: TOK_LPAREN, text: "(", start: i, end: i + 1u64, line: line })
+            expect_regex = true
+            i += 1u64
+            continue
+        }
+        if b == 0x29u8 {
+            out.push(JsToken { kind: TOK_RPAREN, text: ")", start: i, end: i + 1u64, line: line })
+            expect_regex = false
+            i += 1u64
+            continue
+        }
+        if b == 0x5bu8 {
+            out.push(JsToken { kind: TOK_LBRACKET, text: "[", start: i, end: i + 1u64, line: line })
+            expect_regex = true
+            i += 1u64
+            continue
+        }
+        if b == 0x5du8 {
+            out.push(JsToken { kind: TOK_RBRACKET, text: "]", start: i, end: i + 1u64, line: line })
+            expect_regex = false
+            i += 1u64
+            continue
+        }
+        // Multi-char punctuation: =>, ?., ===, !==, ==, !=, <=, >=
+        if i + 1u64 < n {
+            let b2: u8 = source.byte(i + 1u64)
+            if (b == 0x3du8 && b2 == 0x3eu8) || (b == 0x3fu8 && b2 == 0x2eu8) {
+                out.push(JsToken { kind: TOK_PUNCT, text: source[i..(i + 2u64)].clone(), start: i, end: i + 2u64, line: line })
+                expect_regex = true
+                i += 2u64
+                continue
+            }
+        }
+        out.push(JsToken { kind: TOK_PUNCT, text: source[i..(i + 1u64)].clone(), start: i, end: i + 1u64, line: line })
+        expect_regex = true
+        i += 1u64
+    }
+    out
+}
+
+priv fn unquote_js_str(s: str) -> str {
+    if s.len() >= 2u64 {
+        return s[1u64..(s.len() - 1u64)].clone()
+    }
+    s.clone()
+}
+
+priv fn find_matching_paren(tokens: Vec<JsToken>, open_idx: u64) -> Option<u64> {
+    let depth: u32 = 0u32
+    for i in open_idx..tokens.len() {
+        if tokens[i].kind == TOK_LPAREN { depth += 1u32 }
+        else if tokens[i].kind == TOK_RPAREN {
+            depth -= 1u32
+            if depth == 0u32 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn collect_binding_idents(tokens: Vec<JsToken>, start_idx: u64, mut declared: std.BTreeSet<str>) {
+    let depth: u32 = 0u32
+    for i in start_idx..tokens.len() {
+        let t: JsToken = tokens[i].clone()
+        if t.kind == TOK_LBRACE || t.kind == TOK_LBRACKET { depth += 1u32; continue }
+        if t.kind == TOK_RBRACE || t.kind == TOK_RBRACKET {
+            depth -= 1u32
+            if depth == 0u32 { return }
+            continue
+        }
+        if t.kind == TOK_IDENT {
+            // In `{ a: b }`, `a` is property key, `b` is bound identifier.
+            if i + 1u64 < tokens.len() && tokens[i + 1u64].kind == TOK_PUNCT && tokens[i + 1u64].text == ":" {
+                continue
+            }
+            let _ = declared.insert(t.text)
+        }
+    }
+}
+
+priv fn collect_param_idents(tokens: Vec<JsToken>, from: u64, to: u64, mut declared: std.BTreeSet<str>) {
+    let in_type: bool = false
+    let depth: u32 = 0u32
+    for i in from..to {
+        let t: JsToken = tokens[i].clone()
+        if t.kind == TOK_LBRACE || t.kind == TOK_LBRACKET || t.kind == TOK_LPAREN {
+            depth += 1u32
+            continue
+        }
+        if t.kind == TOK_RBRACE || t.kind == TOK_RBRACKET || t.kind == TOK_RPAREN {
+            if depth > 0u32 { depth -= 1u32 }
+            continue
+        }
+        if depth == 0u32 && t.kind == TOK_PUNCT && t.text == "," {
+            in_type = false
+            continue
+        }
+        if depth == 0u32 && t.kind == TOK_PUNCT && t.text == ":" {
+            in_type = true
+            continue
+        }
+        if !in_type && t.kind == TOK_IDENT && !is_js_keyword(t.text) {
+            if i + 1u64 < to && tokens[i + 1u64].kind == TOK_PUNCT && tokens[i + 1u64].text == ":" && depth > 0u32 {
+                continue
+            }
+            let _ = declared.insert(t.text)
+        }
+    }
+}
+
+priv fn is_js_keyword(w: str) -> bool {
+    match w {
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
+        | "delete" | "do" | "else" | "export" | "extends" | "false" | "finally" | "for"
+        | "function" | "if" | "import" | "in" | "instanceof" | "let" | "new" | "null"
+        | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof"
+        | "var" | "void" | "while" | "with" | "yield" | "async" | "await" | "of"
+        | "as" | "from" | "type" | "interface" | "readonly" | "unknown" | "never"
+        | "string" | "number" | "boolean" | "any" | "undefined" => true,
+        _ => false,
+    }
+}

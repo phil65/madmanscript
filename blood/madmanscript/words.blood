@@ -1,0 +1,381 @@
+/// Words for agent-readable error messages and shared JSON value helpers.
+namespace madmanscript
+
+/// Formats a JSON value as it would stand in a file, truncated to 60 characters.
+pub fn got(value: Option<std.json.Value>) -> str {
+    match value {
+        .None => "nothing",
+        .Some(v) => got_value(v),
+    }
+}
+
+/// Formats a concrete JSON value as short text (up to 60 Unicode scalar values).
+pub fn got_value(value: std.json.Value) -> str {
+    let encoded: str = value.encode()
+    slice_chars(encoded, 60u64)
+}
+
+/// Joins parts with commas and " or " before the last item.
+pub fn joined(parts: Vec<str>) -> str {
+    let n: u64 = parts.len()
+    if n == 0u64 {
+        return ""
+    }
+    if n == 1u64 {
+        return parts[0u64].clone()
+    }
+    let out: str = ""
+    for i in 0..(n - 1u64) {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(parts[i])
+    }
+    out.push(" or ")
+    out.push(parts[n - 1u64])
+    out
+}
+
+/// Formats a list of strings as JSON-quoted literals joined with commas and " or ".
+pub fn quoted(parts: Vec<str>) -> str {
+    let qs: Vec<str> = [std.json.encode(p) for p in parts]
+    joined(qs)
+}
+
+/// Returns up to `max` candidates closest to `word`: substring matches first, then low edit distance.
+pub fn closest(word: str, candidates: Vec<str>, max: u64) -> Vec<str> {
+    let a: str = ascii_lower(word)
+    if a.is_empty() || max == 0u64 {
+        return []
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let scored: Vec<(f64, u64, str)> = []
+    let a_chars: Vec<u32> = to_codepoints(a)
+    let a_len: u64 = a_chars.len()
+    for idx in 0..candidates.len() {
+        let cand: str = candidates[idx].clone()
+        if cand.is_empty() || seen.contains(cand) {
+            continue
+        }
+        let _ = seen.insert(cand.clone())
+        let b: str = ascii_lower(cand)
+        let b_chars: Vec<u32> = to_codepoints(b)
+        let b_len: u64 = b_chars.len()
+        let min_len: u64 = if a_len < b_len { a_len } else { b_len }
+        let max_len: u64 = if a_len > b_len { a_len } else { b_len }
+        let inside: bool = min_len >= 3u64 && (a.contains(b) || b.contains(a))
+        let score: f64 = if inside {
+            0.2
+        } else {
+            let d: u64 = levenshtein(a_chars, b_chars)
+            d.to_f64() / max_len.to_f64()
+        }
+        if score <= 0.45 {
+            scored.push((score, idx, move cand))
+        }
+    }
+    scored.sort_by { x, y =>
+        if x.0 < y.0 {
+            .Less
+        } else if x.0 > y.0 {
+            .Greater
+        } else if x.1 < y.1 {
+            .Less
+        } else if x.1 > y.1 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out: Vec<str> = []
+    let lim: u64 = if scored.len() < max { scored.len() } else { max }
+    for i in 0..lim {
+        out.push(scored[i].2.clone())
+    }
+    out
+}
+
+/// Checks whether `name` is an ASCII identifier starting with a letter and at most `max_len` bytes.
+pub fn is_identifier(name: str, max_len: u64) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > max_len {
+        return false
+    }
+    let first: u8 = name.byte(0u64)
+    if !is_ascii_alpha(first) {
+        return false
+    }
+    for i in 1..n {
+        let b: u8 = name.byte(i)
+        if !is_ascii_word(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether `text` is a 6-digit hex color `#rrggbb`.
+pub fn is_hex_color(text: str) -> bool {
+    if text.len() != 7u64 || text.byte(0u64) != 0x23u8 {
+        return false
+    }
+    for i in 1..7u64 {
+        if !is_ascii_hex(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers shared across madmanscript modules
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn is_ascii_word(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 0x5fu8
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 0x41u8 && b <= 0x46u8) || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn to_codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let cp: u32 = c
+        out.push(cp)
+    }
+    out
+}
+
+priv fn slice_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    let n: u64 = s.len()
+    while byte_pos < n && count < max_chars {
+        let dec: std.text.Decoded = std.text.decode_char(s, byte_pos)
+        byte_pos += dec.len
+        count += 1u64
+    }
+    s[0u64..byte_pos].clone()
+}
+
+priv fn char_len(s: str) -> u64 {
+    let count: u64 = 0u64
+    for _ in s.chars() {
+        count += 1u64
+    }
+    count
+}
+
+priv fn levenshtein(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let alen: u64 = a.len()
+    let blen: u64 = b.len()
+    let row: Vec<u64> = Vec.with_capacity<u64>(blen + 1u64)
+    for j in 0..(blen + 1u64) {
+        row.push(j)
+    }
+    for i in 1..(alen + 1u64) {
+        let next: Vec<u64> = Vec.with_capacity<u64>(blen + 1u64)
+        next.push(i)
+        for j in 1..(blen + 1u64) {
+            let del_cost: u64 = row[j] + 1u64
+            let ins_cost: u64 = next[j - 1u64] + 1u64
+            let sub_add: u64 = if a[i - 1u64] == b[j - 1u64] { 0u64 } else { 1u64 }
+            let sub_cost: u64 = row[j - 1u64] + sub_add
+            let m1: u64 = if del_cost < ins_cost { del_cost } else { ins_cost }
+            let m2: u64 = if m1 < sub_cost { m1 } else { sub_cost }
+            next.push(m2)
+        }
+        row = move next
+    }
+    row[blen]
+}
+
+priv fn json_null() -> std.json.Value {
+    std.json.Value.Null
+}
+
+priv fn json_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn json_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn json_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+priv fn json_f64(n: f64) -> std.json.Value {
+    if !std.f64.is_finite(n) {
+        return std.json.Value.Null
+    }
+    // Format exact safe integers without trailing ".0" to match JS JSON.stringify.
+    let truncated: f64 = std.f64.trunc(n)
+    if truncated == n && n >= -9007199254740991.0 && n <= 9007199254740991.0 {
+        let i: i64 = n.to_i64()
+        if i == 0i64 {
+            return std.json.Value.from_i64(0i64)
+        }
+        return std.json.Value.from_i64(i)
+    }
+    std.json.Value.from_f64(n)
+}
+
+priv fn json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    std.json.Value.List { items: out.items }
+}
+
+priv fn json_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = Vec.with_capacity<str>(entries.len())
+    let values: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(entries.len())
+    for i in 0..entries.len() {
+        keys.push(entries[i].0.clone())
+        values.push(entries[i].1.clone())
+    }
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+priv fn json_object_from_map(m: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = m.entries_cloned()
+    json_object(entries)
+}
+
+priv fn json_get_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            // Return the last matching key to match JS object semantics if duplicated.
+            let found: Option<std.json.Value> = .None
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_has_key(v: std.json.Value, key: str) -> bool {
+    json_get_opt(v, key).is_some()
+}
+
+priv fn json_object_keys(v: std.json.Value) -> Vec<str> {
+    match v {
+        std.json.Value.Object { keys, .. } => {
+            let out: Vec<str> = []
+            for i in 0..keys.len() {
+                out.push(keys[i].clone())
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+priv fn json_object_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            let out: Vec<(str, std.json.Value)> = []
+            for i in 0..n {
+                out.push((keys[i].clone(), values[i].clone()))
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+priv fn json_list_items(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        std.json.Value.List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+            .Some(move out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn json_is_safe_int_f64(n: f64) -> bool {
+    std.f64.is_finite(n) && std.f64.trunc(n) == n && n >= -9007199254740991.0 && n <= 9007199254740991.0
+}
+
+priv fn json_as_safe_int(v: std.json.Value) -> Option<i64> {
+    if !v.is_number() {
+        return .None
+    }
+    if v.as_f64() is .Some(n) {
+        if json_is_safe_int_f64(n) {
+            return .Some(n.to_i64())
+        }
+    }
+    .None
+}
+
+priv fn json_as_finite_f64(v: std.json.Value) -> Option<f64> {
+    if !v.is_number() {
+        return .None
+    }
+    if v.as_f64() is .Some(n) {
+        if std.f64.is_finite(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn json_str_list(v: std.json.Value) -> Option<Vec<str>> {
+    if json_list_items(v) is .Some(items) {
+        let out: Vec<str> = []
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) {
+                out.push(move s)
+            } else {
+                return .None
+            }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn format_f64_clean(n: f64) -> str {
+    json_f64(n).encode()
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}

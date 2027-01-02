@@ -1,0 +1,670 @@
+/// Contact-sheet layout solver and model vision budgets matching `src/sheet.ts`.
+namespace madmanscript
+
+priv const SHEET_LINE: u64 = 30u64
+priv const SHEET_TITLE: u64 = 42u64
+priv const SHEET_MIN_WIDTH: u64 = 180u64
+priv const SHEET_MIN_HEIGHT: u64 = 132u64
+
+/// Pixel dimensions after rotation.
+@derive(Copy, std.Eq)
+pub struct Size {
+    pub width: u64
+    pub height: u64
+}
+
+/// Axis-aligned pixel rectangle.
+@derive(Copy, std.Eq)
+pub struct BoxRect {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+/// Positioned caption text rectangle with font size in pixels.
+pub struct Caption {
+    pub text: str
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+    pub font: u64
+}
+
+/// One placed cell in a planned sheet.
+pub struct SheetCell {
+    pub index: u64
+    pub source: BoxRect
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+    pub label: Option<Caption>
+}
+
+/// Delivery-size layout plan for one contact sheet page.
+pub struct SheetPlan {
+    pub width: u64
+    pub height: u64
+    pub background: str
+    pub ink: str
+    pub title: Option<Caption>
+    pub cells: Vec<SheetCell>
+}
+
+/// Target vision model frame budget preset.
+@derive(Copy, std.Eq)
+pub enum VisionModel {
+    ClaudeOlder,
+    Claude,
+    Gpt,
+    GptOriginal,
+    Gemini,
+}
+
+/// Labels behavior for `plan_sheet`.
+pub enum LabelsOption {
+    Default,
+    None,
+    Custom { labels: Vec<str> },
+}
+
+/// Options controlling `plan_sheet`.
+pub struct SheetOptions {
+    pub columns: Option<u64>
+    pub labels: LabelsOption
+    pub gap: u64
+    pub large: Option<u64>
+    pub crop: bool
+    pub background: str
+    pub title: str
+    pub model: VisionModel
+    pub longest: Option<u64>
+}
+
+/// Default `SheetOptions` (`claude-older`, gap 10, background `#f6f5f2`, numbered labels).
+pub fn SheetOptions.default() -> SheetOptions {
+    SheetOptions {
+        columns: .None,
+        labels: LabelsOption.Default,
+        gap: 10u64,
+        large: .None,
+        crop: false,
+        background: "#f6f5f2",
+        title: "",
+        model: VisionModel.ClaudeOlder,
+        longest: .None,
+    }
+}
+
+/// Error returned when sheet options or input picture sizes are invalid.
+pub struct SheetError {
+    pub message: str
+}
+
+/// Parses `VisionModel` from its string preset name.
+pub fn parse_vision_model(name: str) -> Option<VisionModel> {
+    match name {
+        "claude-older" => .Some(VisionModel.ClaudeOlder),
+        "claude" => .Some(VisionModel.Claude),
+        "gpt" => .Some(VisionModel.Gpt),
+        "gpt-original" => .Some(VisionModel.GptOriginal),
+        "gemini" => .Some(VisionModel.Gemini),
+        _ => .None,
+    }
+}
+
+/// Returns `(side, unit, count)` budget parameters for a `VisionModel`.
+pub fn vision_frame(model: VisionModel) -> (u64, u64, u64) {
+    match model {
+        VisionModel.ClaudeOlder => (1568u64, 28u64, 1568u64),
+        VisionModel.Claude => (2576u64, 28u64, 4784u64),
+        VisionModel.Gpt => (2048u64, 32u64, 2500u64),
+        VisionModel.GptOriginal => (3000u64, 32u64, 30000u64),
+        VisionModel.Gemini => (2304u64, 768u64, 9u64),
+    }
+}
+
+/// Parses `SheetOptions` from a JSON value (used by `sheet(pictures, options)` in JS runs).
+pub fn parse_sheet_options(raw: std.json.Value) -> SheetOptions fails { SheetError } {
+    if raw.is_null() {
+        return SheetOptions.default()
+    }
+    if !raw.is_object() {
+        fail SheetError { message: "give sheet an object of options such as { columns: 2 }" }
+    }
+    let allowed: Vec<str> = ["columns", "labels", "gap", "large", "crop", "background", "title", "for", "longest"]
+    let keys: Vec<str> = json_object_keys(raw)
+    for i in 0..keys.len() {
+        if !vec_contains_str(allowed, keys[i]) {
+            fail SheetError { message: "unknown sheet option \"${keys[i]}\", use ${std.text.join(allowed, ", ")}" }
+        }
+    }
+    let opts: SheetOptions = SheetOptions.default()
+    if json_get_opt(raw, "for") is .Some(mv) {
+        match mv.as_str() {
+            .Some(ms) => match parse_vision_model(ms) {
+                .Some(m) => opts.model = m,
+                .None => fail SheetError { message: "set for to one of claude-older, claude, gpt, gpt-original, gemini" },
+            },
+            .None => fail SheetError { message: "set for to one of claude-older, claude, gpt, gpt-original, gemini" },
+        }
+    }
+    if json_get_opt(raw, "longest") is .Some(v) {
+        match json_as_safe_int(v) {
+            .Some(n) if n >= 256i64 && n <= 3000i64 => opts.longest = .Some(n.to_u64()),
+            _ => fail SheetError { message: "set longest to a whole number from 256 to 3000" },
+        }
+    }
+    if json_get_opt(raw, "gap") is .Some(v) {
+        match json_as_safe_int(v) {
+            .Some(n) if n >= 0i64 && n <= 40i64 => opts.gap = n.to_u64(),
+            _ => fail SheetError { message: "set gap to a whole number from 0 to 40" },
+        }
+    }
+    if json_get_opt(raw, "columns") is .Some(v) {
+        match json_as_safe_int(v) {
+            .Some(n) if n >= 1i64 && n <= 256i64 => opts.columns = .Some(n.to_u64()),
+            _ => fail SheetError { message: "set columns to a whole number from 1 to 256" },
+        }
+    }
+    if json_get_opt(raw, "large") is .Some(v) {
+        match json_as_safe_int(v) {
+            .Some(n) if n >= 1i64 => opts.large = .Some(n.to_u64()),
+            _ => fail SheetError { message: "set large to a whole number from 1 to 256" },
+        }
+    }
+    if json_get_opt(raw, "labels") is .Some(v) {
+        if v.as_bool() == .Some(false) {
+            opts.labels = LabelsOption.None
+        } else if json_str_list(v) is .Some(ls) {
+            opts.labels = LabelsOption.Custom { labels: move ls }
+        } else {
+            fail SheetError { message: "give labels one text for each picture, or write labels: false" }
+        }
+    }
+    if json_get_opt(raw, "title") is .Some(v) {
+        match v.as_str() {
+            .Some(t) => opts.title = move t,
+            .None => fail SheetError { message: "give title a text such as 'First views'" },
+        }
+    }
+    if json_get_opt(raw, "crop") is .Some(v) {
+        match v.as_bool() {
+            .Some(c) => opts.crop = c,
+            .None => fail SheetError { message: "set crop to true or false" },
+        }
+    }
+    if json_get_opt(raw, "background") is .Some(v) {
+        match v.as_str() {
+            .Some(bg) if is_hex_color(bg) => opts.background = move bg,
+            _ => fail SheetError { message: "write a background such as '#ffffff'" },
+        }
+    }
+    opts
+}
+
+/// Plans contact sheets at delivery size, splitting into multiple pages when cells would shrink below 180x132.
+pub fn plan_sheet(pictures: Vec<Size>, options: SheetOptions) -> Vec<SheetPlan> fails { SheetError } {
+    let s: ResolvedSettings = validate_sheet_settings(pictures, options)?
+    plan_page(pictures, 0u64, pictures.len(), s)
+}
+
+// ---------------------------------------------------------------------------
+// Internal layout solver
+// ---------------------------------------------------------------------------
+
+priv struct ResolvedSettings {
+    pub columns: Option<u64>
+    pub large: Option<u64>
+    pub labels: LabelsOption
+    pub gap: u64
+    pub title: str
+    pub background: str
+    pub crop: bool
+    pub ink: str
+    pub line: u64
+    pub head: u64
+    pub side: u64
+    pub unit: u64
+    pub count: u64
+}
+
+priv struct LayoutCandidate {
+    pub boxes: Vec<BoxRect>
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Copy)
+priv struct GridPos {
+    pub col: u64
+    pub row: u64
+    pub big: bool
+}
+
+priv fn validate_sheet_settings(pictures: Vec<Size>, options: SheetOptions) -> ResolvedSettings fails { SheetError } {
+    let n: u64 = pictures.len()
+    if n == 0u64 || n > 256u64 {
+        fail SheetError { message: "give sheet a list of 1 to 256 pictures" }
+    }
+    for i in 0..n {
+        if pictures[i].width == 0u64 || pictures[i].height == 0u64 {
+            fail SheetError { message: "give picture ${i + 1u64} a positive whole width and height" }
+        }
+    }
+    let frame: (u64, u64, u64) = vision_frame(options.model)
+    let longest: u64 = options.longest ?? frame.0
+    if longest < 256u64 || longest > 3000u64 {
+        fail SheetError { message: "set longest to a whole number from 256 to 3000" }
+    }
+    if options.gap > 40u64 {
+        fail SheetError { message: "set gap to a whole number from 0 to 40" }
+    }
+    if options.columns is .Some(c) && (c < 1u64 || c > 256u64) {
+        fail SheetError { message: "set columns to a whole number from 1 to 256" }
+    }
+    if options.large is .Some(lg) && (lg < 1u64 || lg > n) {
+        fail SheetError { message: "set large to a whole number from 1 to ${n}" }
+    }
+    if options.labels is LabelsOption.Custom { labels } {
+        if labels.len() != n {
+            fail SheetError { message: "give labels one text for each picture, or write labels: false" }
+        }
+    }
+    if !is_hex_color(options.background) {
+        fail SheetError { message: "write a background such as '#ffffff'" }
+    }
+    let r: f64 = linear_channel(options.background, 1u64)
+    let g: f64 = linear_channel(options.background, 3u64)
+    let b: f64 = linear_channel(options.background, 5u64)
+    let light: f64 = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    let ink: str = if light > 0.18 { "#101010" } else { "#ffffff" }
+    let line_h: u64 = match options.labels { LabelsOption.None => 0u64, _ => SHEET_LINE }
+    let head_h: u64 = if options.title.is_empty() { 0u64 } else { SHEET_TITLE }
+    let eff_side: u64 = if longest < frame.0 { longest } else { frame.0 }
+    ResolvedSettings {
+        columns: options.columns,
+        large: options.large,
+        labels: options.labels.clone(),
+        gap: options.gap,
+        title: options.title.clone(),
+        background: options.background.clone(),
+        crop: options.crop,
+        ink: ink,
+        line: line_h,
+        head: head_h,
+        side: eff_side,
+        unit: frame.1,
+        count: frame.2,
+    }
+}
+
+priv fn linear_channel(hex_color: str, offset: u64) -> f64 {
+    let hi: u8 = std.enc.hex_nibble(hex_color.byte(offset)) ?? 0u8
+    let lo: u8 = std.enc.hex_nibble(hex_color.byte(offset + 1u64)) ?? 0u8
+    let v: f64 = ((hi.to_u64() * 16u64) + lo.to_u64()).to_f64() / 255.0
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        std.f64.pow((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn center_u64(size: u64, inside: u64) -> u64 {
+    if inside <= size { 0u64 } else { (inside - size) / 2u64 }
+}
+
+priv fn js_round_pos(x: f64) -> u64 {
+    if x <= 0.0 { 0u64 } else { std.f64.floor(x + 0.5).to_u64() }
+}
+
+priv fn place_cell(size: Size, index: u64, rect: BoxRect, s: ResolvedSettings) -> SheetCell {
+    let rx: f64 = rect.width.to_f64() / size.width.to_f64()
+    let ry: f64 = rect.height.to_f64() / size.height.to_f64()
+    let chosen: f64 = if s.crop {
+        if rx > ry { rx } else { ry }
+    } else {
+        if rx < ry { rx } else { ry }
+    }
+    let scale: f64 = if chosen < 1.0 { chosen } else { 1.0 }
+    let raw_w: u64 = js_round_pos(size.width.to_f64() * scale)
+    let raw_h: u64 = js_round_pos(size.height.to_f64() * scale)
+    let w1: u64 = if raw_w < 1u64 { 1u64 } else { raw_w }
+    let h1: u64 = if raw_h < 1u64 { 1u64 } else { raw_h }
+    let width: u64 = if w1 < rect.width { w1 } else { rect.width }
+    let height: u64 = if h1 < rect.height { h1 } else { rect.height }
+
+    let src_w: u64 = if s.crop {
+        let cw: u64 = js_round_pos(width.to_f64() / scale)
+        if cw < size.width { cw } else { size.width }
+    } else {
+        size.width
+    }
+    let src_h: u64 = if s.crop {
+        let ch: u64 = js_round_pos(height.to_f64() / scale)
+        if ch < size.height { ch } else { size.height }
+    } else {
+        size.height
+    }
+    let src_w_safe: u64 = if src_w < 1u64 { 1u64 } else { src_w }
+    let src_h_safe: u64 = if src_h < 1u64 { 1u64 } else { src_h }
+    let source: BoxRect = BoxRect {
+        x: center_u64(src_w_safe, size.width),
+        y: center_u64(src_h_safe, size.height),
+        width: src_w_safe,
+        height: src_h_safe,
+    }
+    let label_text: str = match s.labels {
+        LabelsOption.None => "",
+        LabelsOption.Default => "${index + 1u64}",
+        LabelsOption.Custom { labels } => {
+            if index < labels.len() { labels[index].clone() } else { "${index + 1u64}" }
+        }
+    }
+    let label: Option<Caption> = if label_text.is_empty() {
+        .None
+    } else {
+        .Some(Caption {
+            text: move label_text,
+            x: rect.x,
+            y: rect.y + rect.height,
+            width: rect.width,
+            height: SHEET_LINE,
+            font: 17u64,
+        })
+    }
+    SheetCell {
+        index: index,
+        source: source,
+        x: rect.x + center_u64(width, rect.width),
+        y: rect.y + center_u64(height, rect.height),
+        width: width,
+        height: height,
+        label: move label,
+    }
+}
+
+priv fn compact_rows(mut cells: Vec<SheetCell>, boxes: Vec<BoxRect>, s: ResolvedSettings) -> u64 {
+    let y: u64 = s.gap + s.head
+    let n: u64 = cells.len()
+    let i: u64 = 0u64
+    while i < n {
+        let end: u64 = i + 1u64
+        let row_h: u64 = cells[i].height
+        while end < n && boxes[end].y == boxes[i].y {
+            if cells[end].height > row_h {
+                row_h = cells[end].height
+            }
+            end += 1u64
+        }
+        while i < end {
+            cells[i].y = y + center_u64(cells[i].height, row_h)
+            if cells[i].label is .Some(lbl) {
+                let updated: Caption = lbl.clone()
+                cells[i].label = .Some(Caption { y: y + row_h, ..updated })
+            }
+            i += 1u64
+        }
+        y += row_h + s.line + s.gap
+    }
+    y
+}
+
+priv fn eval_offer(
+    cand: LayoutCandidate,
+    sizes: Vec<Size>,
+    start: u64,
+    feature: i64,
+    s: ResolvedSettings,
+    mut best: Option<SheetPlan>,
+    mut score: f64,
+) {
+    let cells: Vec<SheetCell> = Vec.with_capacity<SheetCell>(cand.boxes.len())
+    for i in 0..cand.boxes.len() {
+        cells.push(place_cell(sizes[i], start + i, cand.boxes[i], s))
+    }
+    let value: f64 = 0.0
+    for i in 0..cells.len() {
+        let area: f64 = cells[i].width.to_f64() * cells[i].height.to_f64()
+        let weight: f64 = if i.to_i64() == feature { 2.0 } else { 1.0 }
+        value += std.f64.sqrt(area) * weight
+    }
+    if value < score {
+        return
+    }
+    let final_h: u64 = if feature < 0i64 {
+        compact_rows(mut cells, cand.boxes, s)
+    } else {
+        cand.height
+    }
+    if value == score {
+        if best is .Some(prev) {
+            if prev.width * prev.height <= cand.width * final_h {
+                return
+            }
+        }
+    }
+    let title_cap: Option<Caption> = if s.title.is_empty() {
+        .None
+    } else {
+        .Some(Caption {
+            text: s.title.clone(),
+            x: s.gap,
+            y: s.gap,
+            width: if cand.width > s.gap * 2u64 { cand.width - s.gap * 2u64 } else { 1u64 },
+            height: SHEET_TITLE,
+            font: 23u64,
+        })
+    }
+    score = value
+    best = .Some(SheetPlan {
+        width: cand.width,
+        height: final_h,
+        background: s.background.clone(),
+        ink: s.ink.clone(),
+        title: move title_cap,
+        cells: move cells,
+    })
+}
+
+priv fn try_grids(
+    sizes: Vec<Size>,
+    start: u64,
+    feature: i64,
+    s: ResolvedSettings,
+    mut best: Option<SheetPlan>,
+    mut score: f64,
+) {
+    let n: u64 = sizes.len()
+    let max_w: u64 = SHEET_MIN_WIDTH
+    let max_h: u64 = SHEET_MIN_HEIGHT
+    for i in 0..n {
+        if sizes[i].width > max_w { max_w = sizes[i].width }
+        if sizes[i].height > max_h { max_h = sizes[i].height }
+    }
+    let start_across: u64 = match s.columns {
+        .Some(c) => if c < n { c } else { n },
+        .None => 1u64,
+    }
+    let max_patches: u64 = (s.side + s.unit - 1u64) / s.unit
+    let min_single_w: u64 = if s.side > s.gap * 2u64 {
+        let avail: u64 = s.side - s.gap * 2u64
+        if SHEET_MIN_WIDTH < avail { SHEET_MIN_WIDTH } else { avail }
+    } else {
+        1u64
+    }
+    for across in start_across..(n + 1u64) {
+        if across > 1u64 && across * (SHEET_MIN_WIDTH + s.gap) + s.gap > s.side {
+            break
+        }
+        let span: u64 = if feature < 0i64 || n == 1u64 { 1u64 } else { 2u64 }
+        let wide: u64 = if across < span { across } else { span }
+        let at: u64 = 0u64
+        let positions: Vec<GridPos> = Vec.with_capacity<GridPos>(n)
+        let down: u64 = 0u64
+        let feat_placed: Option<GridPos> = .None
+        for i in 0..n {
+            let big: bool = i.to_i64() == feature
+            if big && (at % across) + wide > across {
+                at += across - (at % across)
+            }
+            if feat_placed is .Some(first) {
+                if (at / across) == first.row + 1u64 && (at % across) == first.col {
+                    at += wide
+                }
+            }
+            let pos: GridPos = GridPos { col: at % across, row: at / across, big: big }
+            if big { feat_placed = .Some(pos) }
+            let row_end: u64 = pos.row + (if big { span } else { 1u64 })
+            if row_end > down { down = row_end }
+            positions.push(pos)
+            at += if big { wide } else { 1u64 }
+        }
+        for patches in 1..(max_patches + 1u64) {
+            let raw_w: u64 = patches * s.unit
+            let width: u64 = if raw_w < s.side { raw_w } else { s.side }
+            let raw_h: u64 = (s.count / patches) * s.unit
+            let height: u64 = if raw_h < s.side { raw_h } else { s.side }
+            if width <= s.gap || height <= s.head + s.gap {
+                continue
+            }
+            let cell_w_gross: u64 = (width - s.gap) / across
+            let cell_h_gross: u64 = (height - s.head - s.gap) / down
+            if cell_w_gross <= s.gap || cell_h_gross <= s.line + s.gap {
+                continue
+            }
+            let w_uncapped: u64 = cell_w_gross - s.gap
+            let h_uncapped: u64 = cell_h_gross - s.line - s.gap
+            let w: u64 = if w_uncapped < max_w { w_uncapped } else { max_w }
+            let h: u64 = if h_uncapped < max_h { h_uncapped } else { max_h }
+            if w < min_single_w || h < 1u64 || (n > 1u64 && (w < SHEET_MIN_WIDTH || h < SHEET_MIN_HEIGHT)) {
+                continue
+            }
+            let boxes: Vec<BoxRect> = Vec.with_capacity<BoxRect>(n)
+            for i in 0..n {
+                let p: GridPos = positions[i]
+                let bw: u64 = if p.big { wide * (w + s.gap) - s.gap } else { w }
+                let bh: u64 = if p.big { span * (h + s.line + s.gap) - s.line - s.gap } else { h }
+                boxes.push(BoxRect {
+                    x: s.gap + p.col * (w + s.gap),
+                    y: s.gap + s.head + p.row * (h + s.line + s.gap),
+                    width: bw,
+                    height: bh,
+                })
+            }
+            let cand: LayoutCandidate = LayoutCandidate {
+                boxes: move boxes,
+                width: across * (w + s.gap) + s.gap,
+                height: s.head + down * (h + s.line + s.gap) + s.gap,
+            }
+            eval_offer(cand, sizes, start, feature, s, mut best, mut score)
+        }
+        if s.columns.is_some() {
+            break
+        }
+    }
+}
+
+priv fn build_row_layout(sizes: Vec<Size>, h: u64, across: u64, down: u64, s: ResolvedSettings) -> Option<LayoutCandidate> {
+    let boxes: Vec<BoxRect> = Vec.with_capacity<BoxRect>(sizes.len())
+    let width: u64 = 0u64
+    let x: u64 = s.gap
+    let y: u64 = s.gap + s.head
+    let row_start: u64 = 0u64
+    for i in 0..sizes.len() {
+        let sz: Size = sizes[i]
+        let ratio: f64 = h.to_f64() / sz.height.to_f64()
+        let scale: f64 = if ratio < 1.0 { ratio } else { 1.0 }
+        let scaled_w: u64 = js_round_pos(sz.width.to_f64() * scale)
+        let w: u64 = if scaled_w > SHEET_MIN_WIDTH { scaled_w } else { SHEET_MIN_WIDTH }
+        if w + s.gap * 2u64 > across {
+            return .None
+        }
+        if x + w + s.gap > across {
+            let offset: u64 = center_u64(x, across)
+            for bi in row_start..boxes.len() {
+                boxes[bi].x += offset
+            }
+            row_start = boxes.len()
+            if x > width { width = x }
+            x = s.gap
+            y += h + s.line + s.gap
+        }
+        if y + h + s.line + s.gap > down {
+            return .None
+        }
+        boxes.push(BoxRect { x: x, y: y, width: w, height: h })
+        x += w + s.gap
+    }
+    let final_offset: u64 = center_u64(x, across)
+    for bi in row_start..boxes.len() {
+        boxes[bi].x += final_offset
+    }
+    if x > width { width = x }
+    let height: u64 = y + h + s.line + s.gap
+    let trim_x: u64 = center_u64(width, across)
+    for bi in 0..boxes.len() {
+        boxes[bi].x -= trim_x
+    }
+    .Some(LayoutCandidate { boxes: move boxes, width: width, height: height })
+}
+
+priv fn try_rows(
+    sizes: Vec<Size>,
+    start: u64,
+    s: ResolvedSettings,
+    mut best: Option<SheetPlan>,
+    mut score: f64,
+) {
+    let low: u64 = SHEET_MIN_HEIGHT
+    let tallest: u64 = SHEET_MIN_HEIGHT
+    for i in 0..sizes.len() {
+        if sizes[i].height > tallest { tallest = sizes[i].height }
+    }
+    let max_patches: u64 = (s.side + s.unit - 1u64) / s.unit
+    for patches in 1..(max_patches + 1u64) {
+        let raw_w: u64 = patches * s.unit
+        let across: u64 = if raw_w < s.side { raw_w } else { s.side }
+        let raw_h: u64 = (s.count / patches) * s.unit
+        let down: u64 = if raw_h < s.side { raw_h } else { s.side }
+        let high: u64 = if down < tallest { down } else { tallest }
+        let lo: u64 = low
+        while lo <= high {
+            let mid: u64 = (lo + high) / 2u64
+            if build_row_layout(sizes, mid, across, down, s) is .Some(cand) {
+                eval_offer(cand, sizes, start, -1i64, s, mut best, mut score)
+                lo = mid + 1u64
+                low = lo
+            } else {
+                if mid == 0u64 { break }
+                high = mid - 1u64
+            }
+        }
+    }
+}
+
+priv fn plan_page(pictures: Vec<Size>, start: u64, end: u64, s: ResolvedSettings) -> Vec<SheetPlan> {
+    let sizes: Vec<Size> = pictures.slice(start, end)
+    let feature: i64 = match s.large {
+        .Some(lg) if lg > start && lg <= end => (lg - start - 1u64).to_i64(),
+        _ => -1i64,
+    }
+    let best: Option<SheetPlan> = .None
+    let score: f64 = 0.0
+    try_grids(sizes, start, feature, s, mut best, mut score)
+    if s.columns.is_none() && !s.crop && feature < 0i64 && sizes.len() > 1u64 {
+        try_rows(sizes, start, s, mut best, mut score)
+    }
+    if best is .Some(plan) {
+        return [move plan]
+    }
+    let middle: u64 = start + (sizes.len() / 2u64)
+    let left: Vec<SheetPlan> = plan_page(pictures, start, middle, s)
+    let right: Vec<SheetPlan> = plan_page(pictures, middle, end, s)
+    for i in 0..right.len() {
+        left.push(right[i].clone())
+    }
+    left
+}

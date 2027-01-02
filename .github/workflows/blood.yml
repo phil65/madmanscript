@@ -1,0 +1,33 @@
+name: Blood
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood.yml"
+  pull_request:
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood.yml"
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
+      - name: Stage psychoscript
+        run: blood/tools/fetch-psychoscript.sh
+      - name: Fetch Blood dependencies
+        working-directory: blood
+        run: blood pkg fetch
+      - name: Check, test, and lint
+        run: blood/tools/check.sh

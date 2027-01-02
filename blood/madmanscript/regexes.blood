@@ -1,0 +1,408 @@
+/// ReDoS regular expression guard matching `src/regexes.ts`.
+/// Refuses regular expressions that could take exponential time before running them.
+namespace madmanscript
+
+/// Ways through a text times the length of the expression (~1 second budget).
+pub const REGEX_MOST_STEPS: f64 = 100000000.0
+
+/// Maximum source characters allowed in a regular expression.
+pub const REGEX_LONGEST: u64 = 1000u64
+
+/// A slow regex literal found while scanning source text.
+pub struct SlowRegex {
+    pub problem: str
+    pub line: u32
+}
+
+/// Upper bound on backtracking work for `/source/flags` on a text of `length` characters.
+/// Returns `+Infinity` for repeated groups, backreferences, `v` flag, or expressions over 1000 chars.
+pub fn most_steps(source: str, flags: str, length: u64) -> f64 {
+    if flags.contains("v") || source.len() > REGEX_LONGEST || has_backref(source) {
+        return std.f64.INFINITY
+    }
+    let each: f64 = (length + 1u64).to_f64()
+    let steps: f64 = each
+    let ordered: bool = !has_lookaround(source)
+    let ends: f64 = 1.0
+    let size: f64 = (source.len() + 1u64).to_f64()
+    let group: bool = false
+    let n: u64 = source.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rep: (u64, u64, bool) = match_repeated(source, i)
+        if rep.0 > 0u64 {
+            if group {
+                return std.f64.INFINITY
+            }
+            size += rep.1.to_f64()
+            if !rep.2 {
+                if ordered {
+                    ends += 1.0
+                    steps *= (each + ends - 1.0) / ends
+                } else {
+                    steps *= each
+                }
+            }
+            i += rep.0
+            continue
+        }
+        let b: u8 = source.byte(i)
+        if b == 0x3fu8 || b == 0x7cu8 {
+            // '?' or '|'
+            steps *= 2.0
+        }
+        group = b == 0x29u8
+        if b == 0x28u8 {
+            // '(' with optional non-capturing / lookaround / named group / modifier prefix
+            i += skip_group_open(source, i)
+        } else if b == 0x5cu8 {
+            // '\'
+            i += if i + 2u64 <= n { 2u64 } else { 1u64 }
+        } else if b == 0x5bu8 {
+            // '[' character class
+            i += skip_char_class(source, i)
+        } else {
+            i += 1u64
+        }
+    }
+    steps * size
+}
+
+/// Returns an agent-readable error message when `/source/flags` could take too long on `length` chars.
+pub fn too_slow(source: str, flags: str, length: u64) -> Option<str> {
+    if most_steps(source, flags, length) <= REGEX_MOST_STEPS {
+        return .None
+    }
+    let preview: str = slice_chars(source, 80u64)
+    let on_text: str = if length > 0u64 { " on a text of ${length} characters" } else { "" }
+    .Some("the regular expression /${preview}/ could take too long${on_text}: repeat no groups and few things, use no \\1, or use includes, startsWith or split with a plain text")
+}
+
+/// Scans JS/TS source for regex literals and returns the first one that fails `too_slow(_, _, 0)`.
+pub fn slow_literal(source: str) -> Option<SlowRegex> {
+    let n: u64 = source.len()
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    // Track whether `/` starts a regex literal (true after operators, keywords, punctuation, start).
+    let expect_regex: bool = true
+    while i < n {
+        let b: u8 = source.byte(i)
+        if b == 0x0au8 {
+            line += 1u32
+            i += 1u64
+            continue
+        }
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0du8 {
+            i += 1u64
+            continue
+        }
+        // Single-line comment
+        if b == 0x2fu8 && i + 1u64 < n && source.byte(i + 1u64) == 0x2fu8 {
+            i += 2u64
+            while i < n && source.byte(i) != 0x0au8 {
+                i += 1u64
+            }
+            continue
+        }
+        // Block comment
+        if b == 0x2fu8 && i + 1u64 < n && source.byte(i + 1u64) == 0x2au8 {
+            i += 2u64
+            while i + 1u64 < n {
+                if source.byte(i) == 0x0au8 {
+                    line += 1u32
+                }
+                if source.byte(i) == 0x2au8 && source.byte(i + 1u64) == 0x2fu8 {
+                    i += 2u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        // String literals '...' or "..."
+        if b == 0x27u8 || b == 0x22u8 {
+            let quote: u8 = b
+            i += 1u64
+            while i < n {
+                let c: u8 = source.byte(i)
+                if c == 0x5cu8 {
+                    i += if i + 2u64 <= n { 2u64 } else { 1u64 }
+                    continue
+                }
+                if c == 0x0au8 {
+                    line += 1u32
+                }
+                i += 1u64
+                if c == quote {
+                    break
+                }
+            }
+            expect_regex = false
+            continue
+        }
+        // Template literal `...` (skip text portions, keep scanning expressions inside ${...})
+        if b == 0x60u8 {
+            let skipped: (u64, u32) = skip_template_literal(source, i, line)
+            i = skipped.0
+            line = skipped.1
+            expect_regex = false
+            continue
+        }
+        // Regex literal /pattern/flags
+        if b == 0x2fu8 && expect_regex {
+            let start_line: u32 = line
+            let pat_start: u64 = i + 1u64
+            let j: u64 = pat_start
+            let in_class: bool = false
+            let closed: bool = false
+            while j < n {
+                let c: u8 = source.byte(j)
+                if c == 0x0au8 || c == 0x0du8 {
+                    break
+                }
+                if c == 0x5cu8 {
+                    j += if j + 2u64 <= n { 2u64 } else { 1u64 }
+                    continue
+                }
+                if c == 0x5bu8 {
+                    in_class = true
+                } else if c == 0x5du8 {
+                    in_class = false
+                } else if c == 0x2fu8 && !in_class {
+                    closed = true
+                    break
+                }
+                j += 1u64
+            }
+            if closed {
+                let pat: str = source[pat_start..j].clone()
+                let fstart: u64 = j + 1u64
+                let fend: u64 = fstart
+                while fend < n && is_ascii_alpha(source.byte(fend)) {
+                    fend += 1u64
+                }
+                let flg: str = source[fstart..fend].clone()
+                if too_slow(pat, flg, 0u64) is .Some(problem) {
+                    return .Some(SlowRegex { problem: move problem, line: start_line })
+                }
+                i = fend
+                expect_regex = false
+                continue
+            }
+            i += 1u64
+            expect_regex = true
+            continue
+        }
+        // Identifier or keyword
+        if is_ascii_alpha(b) || b == 0x5fu8 || b == 0x24u8 {
+            let start: u64 = i
+            i += 1u64
+            while i < n && (is_ascii_word(source.byte(i)) || source.byte(i) == 0x24u8) {
+                i += 1u64
+            }
+            let word: str = source[start..i].clone()
+            expect_regex = is_regex_preceding_keyword(word)
+            continue
+        }
+        // Numbers
+        if is_ascii_digit(b) {
+            i += 1u64
+            while i < n && (is_ascii_word(source.byte(i)) || source.byte(i) == 0x2eu8) {
+                i += 1u64
+            }
+            expect_regex = false
+            continue
+        }
+        // Punctuation: closing delimiters expect division, others expect regex
+        if b == 0x29u8 || b == 0x5du8 {
+            // ')' or ']'
+            expect_regex = false
+        } else {
+            expect_regex = true
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Generates the single-line JS runtime guard that intercepts RegExp & String regex methods.
+pub fn regex_guard_js(check_name: str) -> str {
+    "(() => { const { defineProperty, getOwnPropertyDescriptor } = ({}).constructor; const check = ${check_name}, call = (() => {}).call, texts = \"\".constructor.prototype, regexes = /a/.constructor.prototype; const source = getOwnPropertyDescriptor(regexes, \"source\").get, flags = getOwnPropertyDescriptor(regexes, \"flags\").get; const lock = (on, name, value) => defineProperty(on, name, { value, writable: false, configurable: false }); const calls = (own) => lock(own, \"call\", call); calls(source), calls(flags); const isRegex = (one) => { try { source.call(one); return one !== regexes } catch { return false } }; for (const name of [\"exec\", \"test\"]) { const own = calls(regexes[name]); lock(regexes, name, function (given) { const text = `$${given}`; if (isRegex(this)) check(source.call(this), flags.call(this), text.length); return own.call(this, text); }); } for (const name of [\"match\", \"matchAll\", \"search\", \"split\", \"replace\", \"replaceAll\"]) { const own = calls(texts[name]), compiles = name[0] === \"m\" || name === \"search\"; lock(texts, name, function (given, ...more) { if (this === null || this === void 0) return own.call(this, given, ...more); const text = `$${this}`; const by = isRegex(given) || given === void 0 || !compiles ? given : `$${given}`; if (isRegex(by)) check(source.call(by), flags.call(by), text.length); else if (compiles && by !== void 0) check(by, \"\", text.length); return own.call(text, by, ...more); }); } lock(regexes, \"constructor\", void 0); })();"
+}
+
+// ---------------------------------------------------------------------------
+// Internal regex pattern scanner helpers
+// ---------------------------------------------------------------------------
+
+priv fn has_backref(source: str) -> bool {
+    let cleaned: str = source.replace("\\\\", "")
+    let n: u64 = cleaned.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if cleaned.byte(i) == 0x5cu8 {
+            let next: u8 = cleaned.byte(i + 1u64)
+            if (next >= 0x31u8 && next <= 0x39u8) || next == 0x6bu8 {
+                return true
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn has_lookaround(source: str) -> bool {
+    let n: u64 = source.len()
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if source.byte(i) == 0x28u8 && source.byte(i + 1u64) == 0x3fu8 {
+            let c2: u8 = source.byte(i + 2u64)
+            if c2 == 0x3du8 || c2 == 0x21u8 {
+                return true
+            }
+            if c2 == 0x3cu8 && i + 3u64 < n {
+                let c3: u8 = source.byte(i + 3u64)
+                if c3 == 0x3du8 || c3 == 0x21u8 {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Matches `^(?:[*+]|\{\d+(?:,\d*)?\})\??` at offset `start`.
+/// Returns `(matched_len, min_repeat_num, is_exact_brace)`.
+priv fn match_repeated(source: str, start: u64) -> (u64, u64, bool) {
+    let n: u64 = source.len()
+    if start >= n {
+        return (0u64, 0u64, false)
+    }
+    let b: u8 = source.byte(start)
+    if b == 0x2au8 || b == 0x2bu8 {
+        // '*' or '+'
+        let len: u64 = if start + 1u64 < n && source.byte(start + 1u64) == 0x3fu8 { 2u64 } else { 1u64 }
+        return (len, 0u64, false)
+    }
+    if b != 0x7bu8 {
+        return (0u64, 0u64, false)
+    }
+    // '{'
+    let j: u64 = start + 1u64
+    let num_start: u64 = j
+    let num_val: u64 = 0u64
+    while j < n && is_ascii_digit(source.byte(j)) {
+        let d: u64 = (source.byte(j) - 0x30u8).to_u64()
+        if num_val < 1000000u64 {
+            num_val = num_val * 10u64 + d
+        }
+        j += 1u64
+    }
+    if j == num_start || j >= n {
+        return (0u64, 0u64, false)
+    }
+    let exact: bool = true
+    if source.byte(j) == 0x2cu8 {
+        exact = false
+        j += 1u64
+        while j < n && is_ascii_digit(source.byte(j)) {
+            j += 1u64
+        }
+    }
+    if j >= n || source.byte(j) != 0x7du8 {
+        return (0u64, 0u64, false)
+    }
+    j += 1u64
+    if j < n && source.byte(j) == 0x3fu8 {
+        j += 1u64
+    }
+    (j - start, num_val, exact)
+}
+
+/// Skips `^\((?:\?(?:[:=!]|<[=!]|<[^>]*>|[a-z-]*:))?` at offset `start`.
+priv fn skip_group_open(source: str, start: u64) -> u64 {
+    let n: u64 = source.len()
+    let i: u64 = start + 1u64
+    if i >= n || source.byte(i) != 0x3fu8 {
+        return 1u64
+    }
+    let j: u64 = i + 1u64
+    if j >= n {
+        return 1u64
+    }
+    let c: u8 = source.byte(j)
+    if c == 0x3au8 || c == 0x3du8 || c == 0x21u8 {
+        return 3u64
+    }
+    if c == 0x3cu8 && j + 1u64 < n {
+        let c2: u8 = source.byte(j + 1u64)
+        if c2 == 0x3du8 || c2 == 0x21u8 {
+            return 4u64
+        }
+        let k: u64 = j + 1u64
+        while k < n && source.byte(k) != 0x3eu8 {
+            k += 1u64
+        }
+        if k < n {
+            return k + 1u64 - start
+        }
+        return 1u64
+    }
+    let k: u64 = j
+    while k < n && (is_ascii_alpha(source.byte(k)) || source.byte(k) == 0x2du8) {
+        k += 1u64
+    }
+    if k < n && source.byte(k) == 0x3au8 {
+        return k + 1u64 - start
+    }
+    1u64
+}
+
+/// Skips `^\[(?:\\[^]|[^\]\\])*\]?` at offset `start`.
+priv fn skip_char_class(source: str, start: u64) -> u64 {
+    let n: u64 = source.len()
+    let i: u64 = start + 1u64
+    while i < n {
+        let c: u8 = source.byte(i)
+        if c == 0x5cu8 {
+            i += if i + 2u64 <= n { 2u64 } else { 1u64 }
+            continue
+        }
+        i += 1u64
+        if c == 0x5du8 {
+            break
+        }
+    }
+    i - start
+}
+
+priv fn skip_template_literal(source: str, start: u64, start_line: u32) -> (u64, u32) {
+    let n: u64 = source.len()
+    let i: u64 = start + 1u64
+    let line: u32 = start_line
+    while i < n {
+        let c: u8 = source.byte(i)
+        if c == 0x5cu8 {
+            i += if i + 2u64 <= n { 2u64 } else { 1u64 }
+            continue
+        }
+        if c == 0x0au8 {
+            line += 1u32
+        }
+        if c == 0x60u8 {
+            i += 1u64
+            break
+        }
+        i += 1u64
+    }
+    (i, line)
+}
+
+priv fn is_regex_preceding_keyword(word: str) -> bool {
+    match word {
+        "return" | "case" | "throw" | "in" | "instanceof" | "typeof" | "void" | "delete" | "new" | "else" | "do" | "of" | "await" | "yield" => true,
+        _ => false,
+    }
+}

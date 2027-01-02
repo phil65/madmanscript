@@ -1,0 +1,269 @@
+/// High-level single-file opener (`open_file`) matching `src/file.ts`.
+/// Inspects `meta`, `options`, `input`, `gives`, validates them, and exposes `make` and `start`.
+namespace madmanscript
+
+priv const MOST_PORT_FAULTS: u64 = 5u64
+
+/// Options for `open_file`.
+pub struct FileOptions {
+    pub generator: GeneratorOptions
+    pub exports: Vec<str>
+}
+
+/// Creates default `FileOptions` with `timeout_ms` and `most` result bytes.
+pub fn FileOptions.new(timeout_ms: u64, most: u64) -> FileOptions {
+    FileOptions {
+        generator: GeneratorOptions.new(timeout_ms, most),
+        exports: [],
+    }
+}
+
+/// Options for a single `OpenFile.make` call.
+pub struct MakeOptions {
+    pub set: std.BTreeMap<str, std.json.Value>
+    pub seed: str
+    pub more: Option<std.json.Value>
+    pub during_fns: Vec<str>
+    pub timeout_ms: Option<u64>
+}
+
+/// Creates default `MakeOptions` (empty settings, seed `"0"`).
+pub fn MakeOptions.default() -> MakeOptions {
+    MakeOptions {
+        set: std.BTreeMap.new<str, std.json.Value>(),
+        seed: "0",
+        more: .None,
+        during_fns: [],
+        timeout_ms: .None,
+    }
+}
+
+/// Settings for `OpenFile.start`.
+pub struct RunSettings {
+    pub set: std.BTreeMap<str, std.json.Value>
+    pub seed: str
+    pub timeout_ms: Option<u64>
+    pub start: StartOptions
+}
+
+/// Creates default `RunSettings`.
+pub fn RunSettings.default() -> RunSettings {
+    RunSettings {
+        set: std.BTreeMap.new<str, std.json.Value>(),
+        seed: "0",
+        timeout_ms: .None,
+        start: StartOptions.default(),
+    }
+}
+
+/// An opened and validated madmanscript file.
+pub struct OpenFile {
+    pub source: str
+    pub meta: Option<std.json.Value>
+    pub options: Options
+    pub schema: std.json.Value
+    pub input: Option<Ports>
+    pub gives: Option<Ports>
+    pub globals: Vec<str>
+    pub constants: std.BTreeMap<str, std.json.Value>
+    priv generator: Generator
+    priv most: u64
+}
+
+/// Opens a file, validates its `options`, `input`, and `gives`, and returns an `OpenFile`.
+pub fn open_file(source: str, options: FileOptions) -> OpenFile needs { Host, Kinds } fails { CodeError, OptionsError } {
+    let gen: Generator = generator_of(source, options.generator)?
+    let ask_names: Vec<str> = ["meta", "options", "input", "gives"]
+    for i in 0..options.exports.len() {
+        if !vec_contains_str(ask_names, options.exports[i]) {
+            ask_names.push(options.exports[i].clone())
+        }
+    }
+    let all: std.BTreeMap<str, std.json.Value> = gen.constants(ask_names)?
+    let meta: Option<std.json.Value> = all.get_cloned("meta")
+    let declared_opts: Option<std.json.Value> = all.get_cloned("options")
+    let own_opts: Options = match options_in(declared_opts) {
+        .Ok(o) => o,
+        .Err(faults) => {
+            let located: Vec<OptionFault> = [
+                OptionFault {
+                    option: f.option.clone(),
+                    message: f.message.clone(),
+                    line: gen.line_of("options", f.option),
+                }
+                for f in faults
+            ]
+            fail OptionsError.from_faults(move located)
+        }
+    }
+    let input_is_custom: bool = vec_contains_str(options.exports, "input")
+    let gives_is_custom: bool = vec_contains_str(options.exports, "gives")
+    let input_ports: Option<Ports> = if !input_is_custom {
+        parse_file_ports(gen, "input", all.get_cloned("input"))?
+    } else {
+        .None
+    }
+    let gives_ports: Option<Ports> = if !gives_is_custom {
+        parse_file_ports(gen, "gives", all.get_cloned("gives"))?
+    } else {
+        .None
+    }
+    let extra_constants: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+    for i in 0..options.exports.len() {
+        let cname: str = options.exports[i].clone()
+        if all.get_cloned(cname) is .Some(v) {
+            extra_constants.insert(move cname, move v)
+        }
+    }
+    let globs: Vec<str> = gen.globals()
+    OpenFile {
+        source: source.clone(),
+        meta: move meta,
+        schema: options_schema(own_opts),
+        options: move own_opts,
+        input: move input_ports,
+        gives: move gives_ports,
+        globals: move globs,
+        constants: move extra_constants,
+        most: options.generator.most,
+        generator: move gen,
+    }
+}
+
+/// Convenience wrapper for `open_file` with no custom host functions or custom port kinds.
+pub fn open_file_pure(source: str, options: FileOptions) -> OpenFile fails { CodeError, OptionsError } {
+    provide { NoHost, NoKinds } {
+        open_file(source, options)?
+    }
+}
+
+/// Returns the 1-based line number of a constant or one of its object fields.
+pub fn OpenFile.line_of(f: OpenFile, name: str, field: Option<str>) -> Option<u32> {
+    f.generator.line_of(name, field)
+}
+
+/// Validates input/options, runs the file's `export default function`, and validates output against `gives`.
+pub fn OpenFile.make(
+    f: OpenFile,
+    input_val: std.json.Value,
+    options: MakeOptions,
+) -> GeneratorResult needs { Host, Kinds } fails { CodeError, OptionsError } {
+    let checked_in: std.json.Value = validate_file_input(f, input_val)?
+    let resolved_set: std.BTreeMap<str, std.json.Value> = read_options(f.options, options.set)?
+    let make_settings: GeneratorMakeSettings = GeneratorMakeSettings {
+        settings: .Some(json_object_from_map(resolved_set)),
+        more: options.more.clone(),
+        during_fns: options.during_fns.clone(),
+        timeout_ms: options.timeout_ms,
+    }
+    let res: GeneratorResult = f.generator.make(checked_in, options.seed, make_settings)?
+    let checked_out: std.json.Value = validate_file_output(f, res.value)?
+    GeneratorResult { value: move checked_out, logs: res.logs }
+}
+
+/// Pure convenience wrapper for `OpenFile.make` with no custom host functions or custom port kinds.
+pub fn OpenFile.make_pure(
+    f: OpenFile,
+    input_val: std.json.Value,
+    options: MakeOptions,
+) -> GeneratorResult fails { CodeError, OptionsError } {
+    provide { NoHost, NoKinds } {
+        f.make(input_val, options)?
+    }
+}
+
+/// Starts an interactive talking run (`ask`, `show`, `tools`, `sheet`) for this opened file.
+pub fn OpenFile.start(
+    f: OpenFile,
+    input_val: std.json.Value,
+    settings: RunSettings,
+) -> RunSession needs { Kinds } fails { CodeError, OptionsError } {
+    let checked_in: std.json.Value = validate_file_input(f, input_val)?
+    let resolved_set: std.BTreeMap<str, std.json.Value> = read_options(f.options, settings.set)?
+    let gen_opts: GeneratorOptions = f.generator.options.clone()
+    if settings.timeout_ms is .Some(t) {
+        gen_opts.timeout_ms = t
+    }
+    start_file_run(
+        f.source,
+        gen_opts,
+        checked_in,
+        settings.seed,
+        json_object_from_map(resolved_set),
+        f.gives,
+        settings.start,
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Internal port checking helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_file_ports(gen: Generator, name: str, raw: Option<std.json.Value>) -> Option<Ports> needs { Kinds } fails { CodeError } {
+    match raw {
+        .None => .None,
+        .Some(v) => match parse_ports(v) {
+            .Ok(ps) => .Some(move ps),
+            .Err(pf) => fail CodeError {
+                message: "${name} ${pf.message}",
+                line: gen.line_of(name, pf.port),
+                kind: ErrorKind.Read,
+                logs: [],
+                column: .None,
+            },
+        },
+    }
+}
+
+priv fn hold_port_faults(gen: Generator, name: str, faults: Vec<PortFault>, says: str) fails { CodeError } {
+    if faults.len() == 0u64 {
+        return
+    }
+    let lim: u64 = if faults.len() < MOST_PORT_FAULTS { faults.len() } else { MOST_PORT_FAULTS }
+    let lines: Vec<str> = []
+    for i in 0..lim {
+        lines.push("${says}: ${faults[i].message}")
+    }
+    if faults.len() > MOST_PORT_FAULTS {
+        lines.push("and ${faults.len() - MOST_PORT_FAULTS} more like these")
+    }
+    fail CodeError {
+        message: std.text.join(lines, "\n"),
+        line: gen.line_of(name, faults[0u64].port),
+        kind: ErrorKind.Run,
+        logs: [],
+        column: .None,
+    }
+}
+
+priv fn validate_file_input(f: OpenFile, input_val: std.json.Value) -> std.json.Value needs { Kinds } fails { CodeError } {
+    match f.input {
+        .None => input_val.clone(),
+        .Some(ports) => {
+            let eff: std.json.Value = if input_val.is_null() { json_object([]) } else { input_val.clone() }
+            let chk: CheckedPorts = check_ports(ports, eff, false)
+            hold_port_faults(f.generator, "input", chk.faults, "its input")?
+            chk.value
+        }
+    }
+}
+
+priv fn validate_file_output(f: OpenFile, output_val: std.json.Value) -> std.json.Value needs { Kinds } fails { CodeError } {
+    match f.gives {
+        .None => output_val.clone(),
+        .Some(ports) => {
+            let chk: CheckedPorts = check_ports(ports, output_val, true)
+            hold_port_faults(f.generator, "gives", chk.faults, "what it gives back")?
+            if f.most > 0u64 && chk.value.encode().len() > f.most {
+                fail CodeError {
+                    message: "it gives back more than ${format_kb(f.most)} kB",
+                    line: .None,
+                    kind: ErrorKind.Run,
+                    logs: [],
+                    column: .None,
+                }
+            }
+            chk.value
+        }
+    }
+}

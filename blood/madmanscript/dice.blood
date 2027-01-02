@@ -1,0 +1,70 @@
+/// Deterministic chance by name: every number comes from its seed and decision name,
+/// matching madmanscript's TypeScript FNV-1a + Murmur3 finalizer bit-for-bit.
+namespace madmanscript
+
+/// Deterministic PRNG bound to a seed string.
+pub struct Dice {
+    pub seed: str
+}
+
+/// Creates a `Dice` generator for the given seed string.
+pub fn Dice.new(seed: str) -> Dice {
+    Dice { seed: seed.clone() }
+}
+
+/// Returns a deterministic number in `[0, 1)` for `(d.seed, name)`.
+pub fn Dice.roll(d: Dice, name: str) -> f64 {
+    chance(d.seed, name)
+}
+
+/// Returns a deterministic number in `[from, to)` for `name`.
+pub fn Dice.between(d: Dice, name: str, from: f64, to: f64) -> f64 {
+    from + (to - from) * chance(d.seed, name)
+}
+
+/// Returns a deterministic whole number in `[from, to]` (both ends included) for `name`.
+pub fn Dice.whole(d: Dice, name: str, from: i64, to: i64) -> i64 {
+    let span: f64 = (to - from + 1i64).to_f64()
+    from + std.f64.floor(chance(d.seed, name) * span).to_i64()
+}
+
+/// Picks a deterministic element from `list` for `name`, or `.None` if `list` is empty.
+pub fn Dice.pick<T: std.Clone>(d: Dice, name: str, list: Vec<T>) -> Option<T> {
+    let n: u64 = list.len()
+    if n == 0u64 {
+        return .None
+    }
+    let idx: u64 = std.f64.floor(chance(d.seed, name) * n.to_f64()).to_u64()
+    let bounded: u64 = if idx >= n { n - 1u64 } else { idx }
+    .Some(list[bounded].clone())
+}
+
+/// Returns `true` for the given `share` (in `[0, 1]`) of decisions.
+pub fn Dice.chance(d: Dice, name: str, share: f64) -> bool {
+    chance(d.seed, name) < share
+}
+
+/// Returns a deterministic number in `[0, 1)` for `(seed, name)`.
+pub fn chance(seed: str, name: str) -> f64 {
+    chance_parts([seed.clone(), name.clone()])
+}
+
+/// Returns a deterministic number in `[0, 1)` for a list of parts joined with `"|"`,
+/// matching `src/dice.ts`'s `chance(...who)` identically.
+pub fn chance_parts(parts: Vec<str>) -> f64 {
+    let joined_text: str = std.text.join(parts, "|")
+    let h: u32 = hash_chance_u32(joined_text)
+    h.to_f64() / 4294967296.0
+}
+
+@overflow(wrap)
+priv fn hash_chance_u32(text: str) -> u32 {
+    let s: u32 = 2166136261u32
+    for c in text.chars() {
+        let cp: u32 = c
+        s = (s ^ cp) * 16777619u32
+    }
+    s = (s ^ (s >> 15u32)) * 0x2c1b3c6du32
+    s = (s ^ (s >> 12u32)) * 0x297a2d39u32
+    s ^ (s >> 15u32)
+}

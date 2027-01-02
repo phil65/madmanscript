@@ -1,0 +1,10 @@
+/// One-file programs for agents: they say what they are, run without any reach, and can ask and show things while they run.
+Package {
+    name: "madmanscript"
+    version: "0.6.1"
+    deps: [
+        Dep { name: "psychoscript", source: .Path { path: "../vendor/psychoscript" } }
+        Dep { name: "regex", source: .Blood }
+    ]
+    caps: []
+}
