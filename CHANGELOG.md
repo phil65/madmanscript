@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `log` for `make` and `start`: what the program wrote with `console`.
+
 ## [0.3.0] - 2027-01-02
 
 - `trusted` for a faster start of checked texts, `yielding` for helpers that give way to a file's own names, and `during`

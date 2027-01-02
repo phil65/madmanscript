@@ -54,6 +54,18 @@ describe('a file that is opened', () => {
   })
 })
 
+test('what a file writes with console comes once it is done, and with the error of one that fails', async () => {
+  const text = `export default async (n) => { console.log('n', n); if (n > 1) throw new Error('no'); return n }`
+  const file = await openFile(text, LIMITS)
+  const all: (readonly string[])[] = []
+  const log = (lines: readonly string[]) => void all.push(lines)
+  await file.make(1, { log })
+  await file.start(0, { log }).result
+  expect(all).toEqual([['n 1'], ['n 0']])
+  await expect(file.make(2, { log })).rejects.toMatchObject({ message: expect.stringContaining('no'), logs: ['n 2'] })
+  expect(all).toHaveLength(2)
+})
+
 describe('an option', () => {
   test.each([
     ['3', 'must be like {'],

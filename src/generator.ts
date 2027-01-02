@@ -44,6 +44,8 @@ interface MakeSettings extends RunOptions {
   help?: Help
   /** What the names in `during` mean for this call. */
   functions?: Functions
+  /** Gets the lines the program wrote with `console`, once it is done, if there are any. Of one that fails the error has them. */
+  log?: (lines: readonly string[]) => void
 }
 
 /**
@@ -362,7 +364,7 @@ export function extended(
     lineIn,
     lineOf: code.lineOf,
     globals: code.globals,
-    make: async (input, roll, { settings, more, help, functions: own = {}, ...limits } = {}) => {
+    make: async (input, roll, { settings, more, help, functions: own = {}, log, ...limits } = {}) => {
       let running = false
       const begin = () => {
         running = true
@@ -375,7 +377,7 @@ export function extended(
       )
       const helped = (helper: unknown, name: unknown, fields: unknown, stack: unknown) =>
         help?.(String(helper), name, fields, lineIn(stack))
-      const { value, cut } = await code(
+      const { value, cut, logs } = await code(
         {
           functions: {
             ...always,
@@ -387,6 +389,7 @@ export function extended(
         limits,
         during.length ? check : undefined,
       )
+      if (logs.length) log?.(logs)
       if (cut) throw tooMuch('it gives back')
       return value
     },

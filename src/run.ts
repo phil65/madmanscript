@@ -119,13 +119,14 @@ export interface Started {
   settings: Readonly<Record<string, unknown>>
   /** Milliseconds of computing. */
   timeout?: number
+  log?: (lines: readonly string[]) => void
 }
 
 /** Throws a `CodeError` when the file can't be read. */
 export function startRun(
   text: string,
   options: GeneratorOptions,
-  { input, roll, settings, timeout }: Started,
+  { input, roll, settings, timeout, log }: Started,
   { tools = {}, confirm = () => false, on, saved }: StartOptions,
 ): Run {
   const byName = new Map<string, Tool>()
@@ -276,7 +277,13 @@ export function startRun(
       signal.throwIfAborted()
       const { state, functions } = once()
       try {
-        return await generator.make(input, roll, { settings, functions, signal, ...(timeout && { timeout }) })
+        return await generator.make(input, roll, {
+          settings,
+          functions,
+          signal,
+          ...(log && { log }),
+          ...(timeout && { timeout }),
+        })
       } catch (error) {
         signal.throwIfAborted()
         const open = [...calls.values()].filter(({ outcome }) => !outcome)
