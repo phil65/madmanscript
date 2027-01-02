@@ -1,12 +1,13 @@
 /**
  * A file that makes data: `export default function name(input, dice, settings)`, and perhaps constants it exports beside that. What
- * it makes is only up to the input, the settings and the seed, in every engine: no clock, no chance but the dice, and each call begins
- * anew. It knows nothing of what the data are.
+ * it makes is up to the input, the settings and the seed in every engine, unless the host allows a clock.
+ * Each call begins anew. It knows nothing of what the data are.
  */
 import {
-  type Code,
+  type Clock,
+  type CodeOptions,
+  type Given,
   CodeError,
-  codeOf,
   compiled,
   fail,
   type Functions,
@@ -60,11 +61,13 @@ export const NO_FUNCTION = 'there is no "export default function": that is what 
 const CLOCK = 'there is no clock here: the same input always gives the same'
 
 /** In the place of what gives something else each time, or is there in some engines only; also for import and require. */
-const REFUSED = {
+const WITHOUT_CLOCK = {
   Date: CLOCK,
   AbortSignal: CLOCK,
   AbortController: CLOCK,
   crypto: CLOCK,
+}
+const REFUSED = {
   Buffer: 'there is no Buffer here',
   require: 'nothing can be loaded here: all it needs is in this file',
 }
@@ -227,6 +230,8 @@ function offsetOf(text: string, { line, column }: { line: number; column: number
 }
 
 export interface GeneratorOptions {
+  /** Allow the clock and chance. A run can then go on only from its saved state. */
+  clock?: true
   /** Milliseconds for one call; the same time again is there for reading the file, which nothing can stop in between. */
   timeout: number
   /** Bytes of what one call gives back. */
@@ -248,6 +253,35 @@ export interface GeneratorOptions {
 /** Reads such a file; throws a `CodeError` when that can't be done. */
 export const generatorOf = (source: string, options: GeneratorOptions): Generator => extended(source, options)
 
+export interface Talk {
+  name: string
+  before: string
+  clock?: Clock
+}
+
+const forbidden = ({ clock }: { clock?: true }) => (clock ? REFUSED : { ...WITHOUT_CLOCK, ...REFUSED })
+
+/** The same rules for a talking program without exports, a main function or dice. */
+export function bare(
+  text: string,
+  options: CodeOptions,
+  { functions, data, log }: Given & Pick<MakeSettings, 'log'>,
+  talk: Talk,
+) {
+  const before = (options.clock ? '' : STEADY) + talk.before + (options.before ?? '')
+  const code = compiled(text, { ...options, before, foreign: true }, talk.clock)
+  const always = { ...functions, ...refusing(forbidden(options)) }
+  return {
+    lineIn: (stack: unknown) => code.lineIn(String(stack)),
+    async run(own: Functions, limits: RunOptions) {
+      const { value, cut, logs } = await code({ functions: { ...always, ...own }, data }, limits)
+      if (logs.length) log?.(logs)
+      if (cut) throw new CodeError(`it gives back more than ${options.most / 1000} kB`, undefined, 'run')
+      return value
+    },
+  }
+}
+
 export function extended(
   source: string,
   {
@@ -259,12 +293,12 @@ export function extended(
     during: names = [],
     ...options
   }: GeneratorOptions,
-  extra?: { name: string; before: string },
+  extra?: Talk,
 ): Generator & { lineIn(stack: unknown): number | undefined } {
   if (source.length > LONGEST) throw new CodeError(`it is longer than ${LONGEST / 1000},000 letters`, undefined, 'read')
   const { text, constants, main } = withoutExports(source, options.timeout)
   // Neither the file nor a function of the host can know these names when it is written.
-  const secret = randomName()
+  const secret = extra?.clock?.data.secret ?? randomName()
   const host = `host_${secret}`
   const data = `data_${secret}`
   const dice = `dice_${secret}`
@@ -276,16 +310,17 @@ export function extended(
     ${begin} return ${main}(${data}.input, ${dice}, ${data}.settings, ${data}.more)`)
   // A host name could hide a built-in needed for the copy.
   const fast =
+    !options.clock &&
     trusted === true &&
     !during.length &&
     !Object.keys(functions).length &&
     ![...helpers, ...Object.keys(refuse)].some((name) => ['Math', 'Object', 'String'].includes(name)) &&
     !NEEDS_ORDINARY.test(text)
   const codeWith = (names: readonly string[], copy: boolean): ReturnType<typeof compiled> => {
-    const first = copy ? copied(`math_${secret}`) : STEADY
+    const first = options.clock ? '' : copy ? copied(`math_${secret}`) : STEADY
     const before = `${first} const ${dice} = ${DICE}(${host}.rolls);${helping(names, host)}${extra?.before ?? ''}`
     try {
-      const code = compiled(text, { ...options, foreign: !copy, typescript: true, before, after })
+      const code = compiled(text, { ...options, foreign: !copy, typescript: true, before, after }, extra?.clock)
       // Whole words of the code: neither "facadeObject" nor a comment is one. Looking through all of it is the slow part.
       const isOwn = (name: string) =>
         new RegExp(`\\b${name}\\b`).test(text) && !code.globals().includes(name) && code.words().has(name)
@@ -307,8 +342,9 @@ export function extended(
     if (typeof name === 'string' || typeof name === 'number') return String(name)
     throw fail('the first thing dice take is a name of its own for each decision: dice.between("width", 6, 9)')
   }
-  let many: Code | undefined | null
-  const forMany = (): Code | null => {
+  let many: ReturnType<typeof compiled> | undefined | null
+  const forMany = (): ReturnType<typeof compiled> | null => {
+    if (options.clock) return null
     const own = code.globals().filter((name) => !HARMLESS.includes(name))
     if (helpers.length || during.length || !own.every((name) => Object.hasOwn(functions, name))) return null
     const words = code.words()
@@ -321,7 +357,7 @@ export function extended(
         for (let i = 0; i < ${data}.length; i++) made.push(await file(${data}[i], ${DICE}(name => ${host}.rollAt(i, name))));
         return made
       })(async (item_${secret}, ${dice}) => { `)
-      return codeOf(inside, {
+      return compiled(inside, {
         ...options,
         most: options.most * TOGETHER,
         foreign: true,
@@ -336,7 +372,7 @@ export function extended(
   }
   const tooMuch = (what: string) => new CodeError(`${what} more than ${options.most / 1000} kB`, undefined, 'run')
   // What is refused stays refused, whatever the host calls its functions.
-  const refused = refusing({ ...REFUSED, ...refuse })
+  const refused = refusing({ ...forbidden(options), ...refuse })
   const early = (helper: unknown) => {
     throw fail(`${String(helper)}() is called outside of "export default function": only what that gives back counts`)
   }
@@ -365,9 +401,10 @@ export function extended(
     lineOf: code.lineOf,
     globals: code.globals,
     make: async (input, roll, { settings, more, help, functions: own = {}, log, ...limits } = {}) => {
-      let running = false
+      let running = extra?.clock?.data.running ?? false
       const begin = () => {
         running = true
+        if (extra?.clock) extra.clock.data.running = true
       }
       const check = (name: string) => {
         if (!running && during.includes(name)) throw fail(tooEarly(name))

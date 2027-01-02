@@ -217,7 +217,8 @@ export async function openSandbox({
       }
       if (answered && !faults.size) continue
       const still = faults.size ? await run.turn() : open
-      const told = where === 'here' ? kept.put(run.save()) : run.save()
+      const snapshot = await run.save()
+      const told = where === 'here' ? kept.put(snapshot) : snapshot
       run.stop()
       const requestState = await codec.mint({ call, run: told, yes: [...yes] }, ctx)
       if (requestState.length > LARGEST_STATE) return failed('it got too much to go on after a question: ask earlier')

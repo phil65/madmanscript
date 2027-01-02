@@ -202,14 +202,18 @@ describe('a saved run', () => {
     const asked = Promise.withResolvers<void>()
     const run = file.start(null, { tools: { price: () => 20 }, on: ({ type }) => type === 'ask' && asked.resolve() })
     await asked.promise
-    const saved = JSON.parse(JSON.stringify(run.save())) as SavedRun
+    const saved = JSON.parse(JSON.stringify(await run.save())) as SavedRun
     run.stop()
     return saved
   }
 
   test('goes on elsewhere without calling a tool again, and tells a new page all of it', async () => {
     const saved = await begun()
-    expect(saved).toEqual({ version: 0, calls: [{ id: '1', name: 'price', input: 'boat', value: 20 }] })
+    expect(saved).toEqual({
+      version: 0,
+      tools: { price: true },
+      calls: [{ id: '1', name: 'price', input: 'boat', value: 20 }],
+    })
     const events: string[] = []
     const price = () => {
       throw new Error('called again')
@@ -247,7 +251,7 @@ describe('a saved run', () => {
       },
     })
     expect(await run.result).toEqual(['b', 'a'])
-    const again = file.start(null, { saved: run.save(), tools: { note: () => 'called again' } })
+    const again = file.start(null, { saved: await run.save(), tools: { note: () => 'called again' } })
     expect(await again.result).toEqual(['b', 'a'])
   })
 })
