@@ -261,7 +261,8 @@ const { bytes, mimeType } = pictures.get(page)
   `pictures.add({ bytes, mimeType, width, height })` with a `Uint8Array` and the dimensions after rotation.
   Treat the bytes as read only. `pictures.get(handle)` returns those four fields and `sheet`, a boolean.
   `pictures.size` counts bytes. One run holds at most 1,000 pictures and 100 million encoded bytes.
-- In this mode a string field named `picture` identifies a handle. Pass it whole, with all its fields unchanged.
+- A handle is an object whose `picture` starts with `picture-` (`isPicture(value)`). Pass it whole, with all its fields
+  unchanged. Other data may have a field of that name.
   `pictures.check(value)` checks even nested handles. The run does this for tools, shows and the final result.
   The run calls `pictures.begin` to bind the store to its save. **Keep the same store with the saved run**.
   The save holds a name for the store and the handles. A missing store after the first picture means starting over.

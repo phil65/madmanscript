@@ -22,6 +22,15 @@ export const smallPng = 500_000
 
 const missing = 'unknown picture, made up, from another run or no longer kept. Get it from a tool in this run'
 
+const MARK = 'picture-'
+/** Ours by its name. Other data may have a field named picture, too, such as the address of a portrait. */
+export const isPicture = (value: unknown): value is Picture =>
+  !!value &&
+  typeof value === 'object' &&
+  'picture' in value &&
+  typeof value.picture === 'string' &&
+  value.picture.startsWith(MARK)
+
 /** One per run. Keep this object alongside the saved run while it waits. */
 export class Pictures {
   readonly #stored = new Map<string, { facts: Picture; bytes: Uint8Array; sheet: boolean }>()
@@ -57,7 +66,7 @@ export class Pictures {
       throw Error('give a picture nonempty bytes and a positive whole width and height')
     if (this.#size + bytes.length > 100_000_000 || this.#stored.size >= 1000)
       throw Error('too many pictures for one run. Request fewer or smaller pictures')
-    const picture = crypto.randomUUID()
+    const picture = MARK + crypto.randomUUID()
     const facts = { picture, width, height, mimeType, ...range }
     this.#stored.set(picture, { facts, bytes, sheet: !!range })
     this.#size += bytes.length
@@ -65,14 +74,13 @@ export class Pictures {
   }
 
   get(value: unknown): Encoded & Size & { sheet: boolean } {
-    if (!value || typeof value !== 'object' || !('picture' in value) || typeof value.picture !== 'string')
-      throw Error(missing)
+    if (!isPicture(value)) throw Error(missing)
     const entry = this.#stored.get(value.picture)
     if (!entry) throw Error(missing)
     const { facts, bytes } = entry
     if (
       Object.keys(value).length !== Object.keys(facts).length ||
-      Object.entries(facts).some(([key, expected]) => (value as Record<string, unknown>)[key] !== expected)
+      Object.entries(facts).some(([key, expected]) => (value as unknown as Record<string, unknown>)[key] !== expected)
     )
       throw Error('picture details changed. Pass the whole picture as the tool gave it')
     return { width: facts.width, height: facts.height, mimeType: facts.mimeType, bytes, sheet: entry.sheet }
@@ -81,7 +89,7 @@ export class Pictures {
   /** Check even pictures nested in a result, a show or a tool argument. */
   check(value: unknown) {
     if (!value || typeof value !== 'object') return
-    if ('picture' in value && typeof value.picture === 'string') this.get(value)
+    if (isPicture(value)) this.get(value)
     else for (const child of Object.values(value)) this.check(child)
   }
 

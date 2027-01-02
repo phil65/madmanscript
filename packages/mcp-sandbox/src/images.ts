@@ -1,14 +1,11 @@
 import type { CallToolResult } from '@modelcontextprotocol/server'
-import { type Encoded, type Picture, Pictures } from 'madmanscript/pictures'
+import { type Encoded, isPicture, type Picture, Pictures } from 'madmanscript/pictures'
 
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value)
 
-function handle(value: unknown): value is Picture {
-  return record(value) && typeof value.picture === 'string'
-}
 function contains(value: unknown): boolean {
-  return handle(value) || (!!value && typeof value === 'object' && Object.values(value).some(contains))
+  return isPicture(value) || (!!value && typeof value === 'object' && Object.values(value).some(contains))
 }
 
 function image({ bytes, mimeType }: Encoded) {
@@ -24,7 +21,7 @@ export function argumentsOf(input: Record<string, unknown>, pictures?: Pictures)
   if (!pictures || !contains(input)) return input
   let total = 0
   function expand(value: unknown): unknown {
-    if (handle(value)) {
+    if (isPicture(value)) {
       const original = pictures!.get(value)
       total += original.bytes.length
       if (total > 100_000_000) throw Error('tool arguments exceed 100 million image bytes. Send fewer pictures')
@@ -95,7 +92,7 @@ export class Displays {
     const text = (item: unknown) => content.push({ type: 'text', text: textOf(item) })
     let total = 0
     const emit = async (item: unknown): Promise<void> => {
-      if (handle(item)) {
+      if (isPicture(item)) {
         const original = this.pictures.get(item)
         const sent = original.sheet ? original : await (await import('./draw.js')).forResult(original)
         total += sent.bytes.length

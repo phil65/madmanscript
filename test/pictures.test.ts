@@ -42,10 +42,20 @@ for (const clock of [undefined, true] as const)
     expect(drawings).toBe(1)
   })
 
+test('other data may have a field named picture', async () => {
+  const me = { name: 'Ann', picture: 'https://example.com/ann.png' }
+  const file = await openFile(
+    'export default async () => [await tools.me(), await tools.again(await tools.me())]',
+    limits,
+  )
+  const tools = { me: () => me, again: (given: unknown) => given }
+  expect(await file.start(null, { pictures: new Pictures(draw), tools }).result).toEqual([me, me])
+})
+
 test('made up, changed and foreign pictures fail before leaving the program', async () => {
   const foreign = await codeOf('return await tools.get()', limits).start({ tools, pictures: new Pictures(draw) }).result
   for (const body of [
-    'return {picture:"p3"}',
+    'return {picture:"picture-3"}',
     'show({one:fake})',
     'return await tools.use({item:fake})',
     'return await sheet([fake])',
