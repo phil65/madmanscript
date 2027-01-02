@@ -126,13 +126,15 @@ psychoscript, used by all their libraries. Graphs, A2UI and `packages/mcp-sandbo
 1. **The file format on one page**, with examples that agentpool-rs (Rust, its own reader) tests against, too. contexter's scripts adapt to
    it: today they have `@title` comments, `min`/`max` and `tools` as a parameter.
 2. **formmotion**, **formhouse** (0.41.0) and **formcloth** use the package since 2027-01-02, so that only madmanscript knows the interpreter.
-3. **contexter** is being switched (2027-01-02), all at once: every script of it goes through one worker. Its tools, credits, approvals,
-   tasks and killable processes stay there. Later, perhaps: reading `input` without running the file, and changing a default in the source.
-4. **[Waiting, both ways](waiting.md)** is built for contexter's scripts. A program with a clock saves the interpreter's
+3. **contexter** uses it since 2027-01-02 (0.119.0), for every script: all go through one worker. Its tools, credits, approvals, tasks
+   and killable processes stayed there. Later, perhaps: reading `input` without running the file, and changing a default in the source.
+4. **[Waiting, both ways](waiting.md)** is built, and contexter's scripts wait that way. A program with a clock saves the interpreter's
    state. Programs without one run again as before.
 5. psychoscript 0.23: nothing in it for us (run ids for namespaces and sessions; a saved run that misses a durable function fails and no
    longer hangs).
-6. Host-bound capabilities for secrets (`needs` / connections without exposing keys to programs): [docs/secrets.md](secrets.md).
+6. A start takes 1 to 7 ms, a plain call of `codeOf` 0.1: the wrapper has a new secret name each time, so the interpreter can't
+   reuse what it compiled. Too little to matter so far.
+7. Host-bound capabilities for secrets (`needs` / connections without exposing keys to programs): [docs/secrets.md](secrets.md).
 
 ## A file as a small process in MCP
 
