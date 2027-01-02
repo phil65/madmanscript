@@ -229,7 +229,7 @@ const run = file.start(input, { set, seed, timeout, tools, confirm, on, log, sav
 | `run.answer(id, value?)` | answers a question, or lets a waiting call go on. Gives back what is wrong; then it stays open |
 | `run.decline(id)` | no answer: `ask` gives `null`, a call fails with "… was declined" |
 | `run.turn()` | for hosts that take turns: resolves with all open questions once the program only waits, with `[]` when it is over |
-| `run.save()` | a `Promise<SavedRun>` of plain JSON. The run stays live |
+| `run.save()` | a `Promise<SavedRun>` of plain JSON. The run stays live, `save({ stop: true })` ends it here in the same step |
 | `run.stop()` | ends it |
 
 ### Events
@@ -266,7 +266,8 @@ The host checks the answer, not the program: `run.answer` gives back a list such
 
 ### Waiting, saving, going on
 
-Waiting for an answer or a tool has no time limit. To put the run away, save it while it waits and then stop it.
+Waiting for an answer or a tool has no time limit. To put the run away, save it while it waits and stop it with that:
+with `save()` and then `stop()` a program that computes beside its open calls could make one more in between.
 Keep the same text, input, settings, seed, host functions and clock setting for the next start. If the clock setting
 differs, `start` tells you how the run was saved and which setting to use.
 
@@ -274,8 +275,7 @@ differs, `start` tells you how the run was saved and which setting to use.
 const run = file.start(input, { tools, on })
 const open = await run.turn()
 if (open.length) {
-  const saved = await run.save()
-  run.stop()
+  const saved = await run.save({ stop: true })
   // Later, possibly in another process
   const next = file.start(input, { tools, on, saved })
   const waiting = await next.turn()

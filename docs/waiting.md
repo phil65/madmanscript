@@ -30,8 +30,7 @@ psychoscript 0.22, a program with names of our kind, one run each on a busy mach
 const file = await openFile(text, { ...limits, clock: true })
 const run = file.start(input, { tools, on })
 await run.turn() // for a file that asks a question
-const saved = await run.save()
-run.stop() // otherwise the live run continues
+const saved = await run.save({ stop: true }) // without it the live run continues
 
 file.start(input, { tools, on, saved }) // another process, another day
 ```

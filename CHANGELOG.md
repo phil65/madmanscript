@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- `run.save({ stop: true })` saves and ends the run in one step. With `save()` and then `stop()`, a program that computes beside
+  its open calls could make one more call in between, and the same one again when it goes on.
+
 ## [0.6.0] - 2027-01-02
 
 - `warmup()`, for a process that runs many programs.
