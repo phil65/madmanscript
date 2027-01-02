@@ -79,6 +79,22 @@ With `clock: true` you can use `Date`, `Math.random()`, `crypto.randomUUID()`, `
 `await ask(…)` stays the same, and `Date.now()` afterwards includes the time spent waiting.
 While a question or tool call is open the whole program may pause, so `AbortSignal.timeout` can fire late.
 
+## Lists and numbers
+
+There is no library: JavaScript itself has most of it, the newer parts too.
+
+```ts
+Array.from({ length: n }, (_, i) => i) // 0 to n - 1
+list.slice(1).map((b, i) => [list[i], b]) // each with the one before it
+names.map((name, i) => [name, sizes[i]]) // two lists side by side
+a.flatMap((x) => b.map((y) => [x, y])) // each with each
+Object.groupBy(rooms, (room) => room.kind) // { bath: […], hall: […] }
+Math.max(low, Math.min(high, value)) // kept between two ends
+numbers().filter((n) => n % 2).take(5).toArray() // the first 5 of a generator without an end
+```
+
+Also `toSorted`, `toReversed`, `at(-1)`, and `union`, `intersection` and `difference` of a `Set`. Not there: `Iterator.zip`, `Iterator.range`.
+
 ## What isn't there
 
 - No `import` and no `require`: all it needs is in the file. `import type` is fine, types are left out.
