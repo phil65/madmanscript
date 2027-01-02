@@ -71,6 +71,53 @@ lists of choices (`{ type: 'array', items: { type: 'string', enum: […] } }`), 
 By default the program may be run again from its start with the answers it had. So decide only by the input, the options, the dice and
 what you were told: then it goes the same way.
 
+## Pictures
+
+Where the host offers pictures, take them from tools. A picture has `width`, `height`, `mimeType` and a string
+called `picture` that belongs to this run. Keep the whole object. You can give it to a tool that takes pictures,
+pass it to `show`, or return it between texts.
+
+```ts
+export default async function () {
+  const shots = await tools.camera.views()
+  const keep = shots.slice(1, 7)
+  const page = await sheet(keep, { title: 'Six views', large: 1 })
+  return [page, 'I left out the first and last.']
+}
+```
+
+`await sheet(pictures, options)` takes 1 to 256 pictures in reading order. It tries different numbers of columns
+and rows of equal height with widths that suit each picture. It keeps pictures at their own size or smaller.
+If cells would be smaller than 180 by 132 pixels, it splits the list and returns several pictures in a list.
+Each then has `first` and `last`, the picture numbers it holds, counting from one. Very narrow pictures can still
+be narrow inside a cell. All options are optional.
+
+| Option | What to write |
+| --- | --- |
+| `columns` | A whole number from 1 to 256 to fix how many go across, up to the number on a page. |
+| `labels` | One string per picture, or `false` for none. By default the pictures are numbered from one. |
+| `gap` | Space between cells and around the page in pixels, from 0 to 40. The default is 10. |
+| `large` | The number of the picture that gets extra room, counting from one. |
+| `crop` | `true` fills the cell from the middle as far as the original size allows. By default the whole picture fits. |
+| `background` | A colour such as `'#182126'`. The default is `'#f6f5f2'`. The ink follows the background. |
+| `title` | One line above each sheet. Long titles and labels end in an ellipsis. |
+| `for` | A model from the table below. Leave it out when unsure. |
+| `longest` | A smaller limit on either side in pixels, a whole number from 256 to 3000. The model limits still apply. |
+
+The supplied painters draw labels at 17 pixels and titles at 23 on the delivered sheet. They keep each image
+below five million bytes after base64 encoding. Use a preset only if the receiving model and detail setting are known.
+A client that shrinks images again, or a sheet inside another sheet, can make small writing hard to read.
+
+Limits checked on 2027-01-02. Count partial patches along both sides.
+
+| `for` | Long side in pixels | Budget and source |
+| --- | ---: | --- |
+| omitted or `'claude-older'` | 1568 | 1568 patches of 28 by 28 for [older Claude](https://platform.claude.com/docs/en/build-with-claude/vision). This is the common frame. |
+| `'claude'` | 2576 | 4784 patches of 28 by 28 for [Claude 4.7 and later](https://platform.claude.com/docs/en/build-with-claude/vision). Claude accepts 10 million base64 bytes per image, five million on Bedrock. Above 20 images keep every side within 3000 pixels. |
+| `'gpt'` | 2048 | 2500 patches of 32 by 32 for [GPT high detail](https://developers.openai.com/api/docs/guides/images-vision). This uses the smaller side limit shared by most models. |
+| `'gpt-original'` | 3000 | Recent [GPT original and auto](https://developers.openai.com/api/docs/guides/images-vision) can keep dimensions up to 65535 but reject more than 30000 patches. We cap the side at 3000 to bound drawing work and fit requests with many images. |
+| `'gemini'` | 2304 | [Gemini](https://ai.google.dev/gemini-api/docs/image-understanding) describes tiles of 768 by 768 at 258 tokens each. We chose three tiles each way. The guide gives no pixel ceiling. |
+
 ## When the host allows the clock
 
 With `clock: true` you can use `Date`, `Math.random()`, `crypto.randomUUID()`, `crypto.getRandomValues`,

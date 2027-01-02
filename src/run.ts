@@ -30,10 +30,11 @@ import {
   wrongFields,
 } from './fields.js'
 import { bare, extended, type GeneratorOptions, type Talk } from './generator.js'
+import type { Picture, Pictures, SheetOptions } from './pictures.js'
 import { isRecord } from './words.js'
 
 /** What takes its time or has an effect: called with one input, as MCP tools are. Both are plain data. */
-export type Tool = (input: never, call: { id: string; signal: Signal }) => unknown
+export type Tool = (input: never, call: { id: string; signal: Signal; pictures?: Pictures }) => unknown
 /** By name, also in groups: `tools.github.list_issues(…)`. */
 export interface Tools {
   readonly [name: string]: Tool | Tools
@@ -59,11 +60,14 @@ interface ToolNames {
   readonly [name: string]: true | ToolNames
 }
 /** Plain JSON for start. Keep the whole value, and only accept one the host can vouch for. */
-export type SavedRun =
+export type SavedRun = { pictures?: string } & (
   | { version: 0; calls: Reply[]; tools?: ToolNames }
   | ({ version: 1; calls: Reply[]; tools: ToolNames } & SavedClock)
+)
 
 export interface StartOptions {
+  /** One store per run, kept by the host across saves. Enables await sheet(pictures, options). */
+  pictures?: Pictures
   /** What the program can call as `tools.name(input)`. */
   tools?: Tools
   /** Which calls wait until somebody says yes: all of them is going step by step. */
@@ -185,7 +189,7 @@ export function startRun(
 
 function talking(
   options: CodeOptions,
-  { tools = {}, confirm = () => false, on, saved }: StartOptions,
+  { tools = {}, confirm = () => false, on, saved, pictures }: StartOptions,
   prepare: (talk: Talk) => {
     lineIn(stack: unknown): number | undefined
     run(functions: Functions, limits: RunOptions): Promise<unknown>
@@ -201,13 +205,31 @@ function talking(
   const names = saved?.tools ?? namesOf(tools)
   const talk = `talk_${clock?.data.secret ?? randomName()}`
   const own = written(names, tools, byName)
-  const before =
+  let before =
     options.talk === false
       ? ` const tools = (({ call: __call }) => (${own}))(${talk});`
       : ` const { ask, show, tools } = (({ call: __call, show: __show }) => { ${TALK} return { ask, show, tools: ${own} } })(${talk});`
+  // Drawing waits and replays just like a tool, even with a clock.
+  const sheet = '<sheet>'
+  if (saved?.pictures !== undefined && !pictures)
+    throw new CodeError('pictures are missing. Keep Pictures with the save or start again', undefined, 'run')
+  if (pictures) {
+    if (byName.has(sheet)) throw new CodeError('rename the tool <sheet> to enable pictures', undefined, 'run')
+    byName.set(sheet, ({ items, options }: { items: Picture[]; options?: SheetOptions }) =>
+      pictures.sheet(items, options),
+    )
+    before += ` const sheet = ((__call) => async (items, options) => await __call("${sheet}", {items, options}, new Error("").stack))(${talk}.call);`
+  }
   /** Without `ask` a tool may have that name. */
   const isQuestion = (name: string) => name === ASK && options.talk !== false
   const { lineIn, run } = prepare({ name: talk, before, clock })
+  let identity: string | undefined
+  try {
+    identity = pictures?.begin(saved?.pictures)
+  } catch (error) {
+    throw new CodeError((error as Error).message, undefined, 'outdated')
+  }
+  const kept = () => (pictures ? { pictures: pictures.size ? identity : '' } : {})
   const stopped = new AbortController()
   const calls = new Map<string, Call>()
   const done: Call[] = []
@@ -219,11 +241,21 @@ function talking(
     told.add(key)
     queueMicrotask(() => on?.(event))
   }
+  const checked = (value: unknown, fromProgram = false) => {
+    try {
+      pictures?.check(value)
+    } catch (error) {
+      const message = (error as Error).message
+      if (fromProgram) throw new CodeError(message, undefined, 'run')
+      throw fail(message)
+    }
+    return value
+  }
   const plain = (value: unknown, what: string): unknown => {
     const json = JSON.stringify(value) ?? 'null'
     if (new TextEncoder().encode(json).length > options.most)
       throw fail(`${what} is more than ${options.most / 1000} kB`)
-    return JSON.parse(json)
+    return checked(JSON.parse(json))
   }
   const finish = (call: Call, outcome: Outcome) => {
     if (call.outcome) return
@@ -246,7 +278,11 @@ function talking(
       const tool = byName.get(call.name)
       if (!tool)
         throw new Error(`tools.${call.name} is no longer available: ask the host to restore it or use another tool`)
-      const value = await tool(call.input as never, { id: call.id, signal: stopped.signal })
+      const value = await tool(call.input as never, {
+        id: call.id,
+        signal: stopped.signal,
+        ...(pictures && { pictures }),
+      })
       finish(call, { value: plain(value, `what ${call.name} gives back`) })
     } catch (error) {
       finish(call, { error: error instanceof Error ? error.message : String(error) })
@@ -355,7 +391,8 @@ function talking(
           if (!one.outcome) one.open = event
           tell(`call ${id}`, event)
         } else {
-          const waits = !one.outcome && !known && byName.has(name) && confirm(name, own)
+          const waits =
+            !one.outcome && !known && byName.has(name) && !(pictures && name === sheet) && confirm(name, own)
           const event: Open = { type: 'call', id, name, input: own, ...(waits && { waits }), ...from }
           if (waits) one.open = event
           tell(`call ${id}`, event)
@@ -393,7 +430,7 @@ function talking(
       signal.throwIfAborted()
       const { state, functions } = once()
       try {
-        return await run(functions, { signal })
+        return checked(await run(functions, { signal }), true)
       } catch (error) {
         signal.throwIfAborted()
         if (clock) throw error
@@ -456,13 +493,13 @@ function talking(
       if (!clock) {
         const calls = done.map(reply)
         end()
-        return { version: 0, tools: names, calls }
+        return { version: 0, tools: names, calls, ...kept() }
       }
       const { saved, pending } = await clock.save(stop)
       // Only answers the host already gave but the suspended interpreter still waits for.
       const sent = done.filter(({ id }) => pending.includes(id)).map(reply)
       end()
-      return { version: 1, ...saved, tools: names, calls: sent }
+      return { version: 1, ...saved, tools: names, calls: sent, ...kept() }
     },
     stop: () => stopped.abort(new Error('stopped')),
   }

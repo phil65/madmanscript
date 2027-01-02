@@ -100,13 +100,16 @@ test('only its own entry loads the graph', () => {
       expect([name, /\.\/(graph|flow|jobs|store|fits)\.js/.test(text(name))]).toEqual([name, false])
 })
 
-test('the options come without the interpreter', () => {
+test('options and pictures come without the interpreter', () => {
   const transpiler = new Bun.Transpiler({ loader: 'ts' })
   const loaded = (name: string): string[] =>
     transpiler
       .scanImports(readFileSync(join(import.meta.dir, '../src', name), 'utf8'))
       .flatMap(({ path }) => (path.startsWith('./') ? loaded(path.replace(/\.js$/, '.ts')) : [path]))
   expect(loaded('declared.ts')).toEqual([])
+  expect(loaded('pictures.ts')).toEqual([])
+  expect(loaded('canvas.ts')).toEqual([])
+
   expect(loaded('a2ui.ts')).toEqual([])
   expect(loaded('index.ts')).toContain('psychoscript')
 })
