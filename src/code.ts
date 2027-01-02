@@ -162,6 +162,8 @@ export class NameTaken extends CodeError {
 export interface CodeOptions {
   /** For start only. A plain call always has the interpreter's clock. */
   clock?: true
+  /** For start only. `false`: the program has its tools, but no `ask` or `show`. These names are free for it and for a tool. */
+  talk?: false
   /** Milliseconds for one run. */
   timeout: number
   /** Bytes of what one run gives back and logs; the rest is cut. */

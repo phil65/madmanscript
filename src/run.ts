@@ -199,7 +199,13 @@ function talking(
   const byName = new Map<string, Tool>()
   const names = saved?.tools ?? namesOf(tools)
   const talk = `talk_${clock?.data.secret ?? randomName()}`
-  const before = ` const { ask, show, tools } = (({ call: __call, show: __show }) => { ${TALK} return { ask, show, tools: ${written(names, tools, byName)} } })(${talk});`
+  const own = written(names, tools, byName)
+  const before =
+    options.talk === false
+      ? ` const tools = (({ call: __call }) => (${own}))(${talk});`
+      : ` const { ask, show, tools } = (({ call: __call, show: __show }) => { ${TALK} return { ask, show, tools: ${own} } })(${talk});`
+  /** Without `ask` a tool may have that name. */
+  const isQuestion = (name: string) => name === ASK && options.talk !== false
   const { lineIn, run } = prepare({ name: talk, before, clock })
   const stopped = new AbortController()
   const calls = new Map<string, Call>()
@@ -300,7 +306,7 @@ function talking(
       const outcome = call.outcome!
       if ('value' in outcome) return outcome.value
       if ('error' in outcome) throw fail(outcome.error)
-      if (call.name === ASK) return null
+      if (isQuestion(call.name)) return null
       throw fail(`${call.name} was declined`)
     }
   }
@@ -330,7 +336,7 @@ function talking(
       call: async (id, name: string, given: unknown, stack: unknown) => {
         const line = lineIn(stack)
         const from = line !== undefined && { line }
-        if (name === ASK) checkQuestion(given)
+        if (isQuestion(name)) checkQuestion(given)
         const own = plain(given, `what ${name} is given`)
         const known = calls.get(id)
         if (clock && known) return answered(known)
@@ -340,7 +346,7 @@ function talking(
           )
         const one = known ?? callOf(id, name, own)
         clock?.open(id)
-        if (name === ASK) {
+        if (isQuestion(name)) {
           const { message, fields = {}, view } = own as { message: string; fields?: Fields; view?: View }
           one.fields = fields
           const question = { message, fields, schema: askSchemaOf(fields), ...(view && { view }) }

@@ -4,6 +4,7 @@
 
 - `warmup()`, for a process that runs many programs.
 - `codeOf(text, { foreign: false }).start(…)` does without the guard for regular expressions, for hosts that can kill the process.
+- `codeOf(text, { talk: false }).start(…)` gives a program its tools, but no `ask` or `show`: both names are free for it and for a tool.
 - With `clock: true` the program has all that the interpreter has, `Buffer` and its own modules (`require('crypto')`), too.
 
 ## [0.5.0] - 2027-01-02

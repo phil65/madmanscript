@@ -346,7 +346,8 @@ finds the first line of the program in a stack.
 For a bare program that talks, use `codeOf(text, options).start({ tools, on, confirm, saved, functions, data, log })`.
 All fields are optional. This gives the same `FileRun` and accepts the same `log` callback as `file.start`. Its `result` is the value the program
 returns. Here the regular expression guard is on unless you set `foreign: false` (for a process you can kill), and the same rules as for files apply, including replay by
-default. Set `clock: true` in `codeOf` to allow the clock in `start`.
+default. Set `clock: true` in `codeOf` to allow the clock in `start`, and `talk: false` if nobody is there to answer: then there is no
+`ask` and no `show`, and the program or a tool may have these names.
 
 ```ts
 const code = codeOf("const t = Date.now(); await ask('Ready?'); return Date.now() - t", { ...limits, clock: true })
