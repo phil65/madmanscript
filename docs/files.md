@@ -52,7 +52,7 @@ export default function house({ plot, names }, dice, set) {
 ## Chance
 
 `dice.between(name, from, to)`, `dice.whole(name, from, to)` (both ends included), `dice.pick(name, list)` and
-`dice.chance(name, share)`. Each decision has a name of its own: the same name is the same number, so one more decision
+`dice.chance(name, share = 0.5)`. Each decision has a name of its own: the same name is the same number, so one more decision
 changes none of the others.
 
 ## Talking while it runs

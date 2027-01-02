@@ -191,7 +191,10 @@ await file.make({ width: 800 }, { set: { count: 5 }, seed: 'monday' })
 ```
 
 **The same input, options and seed give the same data**, in a browser as on a server. Takes `set`, `seed` (or `roll`, your
-own number for each name), `timeout`, `signal`, `functions` for `during`, and `more` and `help` for hosts with helpers.
+own number for each name), `timeout`, `signal`, `functions` for `during`, `log`, and `more` and `help` for hosts with helpers.
+
+`log` gets the lines the program wrote with `console`, all at once when it is done: `{ log: (lines) => … }`, also for `start`. Of a
+program that fails the `CodeError` has them as `logs`.
 
 When the file declares `input` or `gives`, both are checked, and `input` gets its defaults. What doesn't fit is a `CodeError` such as
 `its input: plot.width must be a number from 6, got 4`, with the line of the declaration. The same goes for `start`.
@@ -322,7 +325,7 @@ await file.make(0.5, (name) => chance('monday', name)) // the input, and a numbe
 
 `generatorOf` takes `timeout`, `most`, `trusted`, `functions`, `during`, `helpers`, `yielding` and `refuse` as for `openFile`.
 The third argument of `make` takes `settings` (what the function gets as `set`), `more` (its fourth argument), `functions`
-for `during`, `help(helper, name, fields, line)`, `timeout` and `signal`. `file.together` and `file.globals()` are there,
+for `during`, `help(helper, name, fields, line)`, `log`, `timeout` and `signal`. `file.together` and `file.globals()` are there,
 too. Options that a file declares go through `optionsIn` and `valuesOf`.
 
 ## Limits

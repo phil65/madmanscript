@@ -58,9 +58,11 @@ export interface MakeOptions extends RunOptions {
   help?: Help
   /** What the names in `during` mean for this call. */
   functions?: Functions
+  /** Gets the lines the program wrote with `console`, once it is done, if there are any. Of one that fails the error has them. */
+  log?: (lines: readonly string[]) => void
 }
 
-export interface RunSettings extends StartOptions, Pick<MakeOptions, 'set' | 'seed' | 'roll'> {
+export interface RunSettings extends StartOptions, Pick<MakeOptions, 'set' | 'seed' | 'roll' | 'log'> {
   /** Milliseconds of computing. Waiting for an answer or a tool doesn't count. */
   timeout?: number
 }
@@ -173,8 +175,8 @@ export async function openFile(text: string, options: FileOptions, limits: RunOp
         throw error
       }
     },
-    start: (input, { set = {}, seed = 0, roll = rollOf(seed), timeout, ...more } = {}) => {
-      const run = startRun(text, rest, { input: inputOf(input), roll, settings: settingsOf(set), timeout }, more)
+    start: (input, { set = {}, seed = 0, roll = rollOf(seed), timeout, log, ...more } = {}) => {
+      const run = startRun(text, rest, { input: inputOf(input), roll, settings: settingsOf(set), timeout, log }, more)
       if (!outputs) return run
       const result = run.result.then(resultOf)
       // As in the run itself: who only listens to events hears of it there.

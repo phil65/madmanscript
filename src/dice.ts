@@ -9,8 +9,8 @@ export interface Dice {
   /** Both included. */
   whole(name: string, from: number, to: number): number
   pick<T>(name: string, list: readonly T[]): T
-  /** True for this share of all things, from 0 to 1. */
-  chance(name: string, share: number): boolean
+  /** True for this share of all things, from 0 to 1; without one for half of them. */
+  chance(name: string, share?: number): boolean
 }
 
 /** From 0 to 1 (not included), always the same for the same words. */
