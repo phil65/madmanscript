@@ -61,13 +61,11 @@ export const NO_FUNCTION = 'there is no "export default function": that is what 
 const CLOCK = 'there is no clock here: the same input always gives the same'
 
 /** In the place of what gives something else each time, or is there in some engines only; also for import and require. */
-const WITHOUT_CLOCK = {
+const REFUSED = {
   Date: CLOCK,
   AbortSignal: CLOCK,
   AbortController: CLOCK,
   crypto: CLOCK,
-}
-const REFUSED = {
   Buffer: 'there is no Buffer here',
   require: 'nothing can be loaded here: all it needs is in this file',
 }
@@ -259,7 +257,7 @@ export interface Talk {
   clock?: Clock
 }
 
-const forbidden = ({ clock }: { clock?: true }) => (clock ? REFUSED : { ...WITHOUT_CLOCK, ...REFUSED })
+const forbidden = ({ clock }: { clock?: true }) => (clock ? {} : REFUSED)
 
 /** The same rules for a talking program without exports, a main function or dice. */
 export function bare(
@@ -269,7 +267,7 @@ export function bare(
   talk: Talk,
 ) {
   const before = (options.clock ? '' : STEADY) + talk.before + (options.before ?? '')
-  const code = compiled(text, { ...options, before, foreign: true }, talk.clock)
+  const code = compiled(text, { ...options, before, foreign: options.foreign ?? true }, talk.clock)
   const always = { ...functions, ...refusing(forbidden(options)) }
   return {
     lineIn: (stack: unknown) => code.lineIn(String(stack)),

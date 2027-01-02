@@ -10,6 +10,9 @@ import { guard, slowLiteral, tooSlow } from './regexes.js'
 /** An error the code can catch, and else whoever wrote it reads. */
 export const fail = (message: string): Error => Host.fail('Refused', message)
 
+/** For a process that runs many programs: once, before the first. In Bun later ones get slower without it. Takes some 35 ms. */
+export const warmup = (): Promise<void> => Runtime.warmup()
+
 const LATER = Symbol('later')
 /** Answers when it can: the program gets a promise at once. */
 export interface Later {
@@ -163,7 +166,7 @@ export interface CodeOptions {
   timeout: number
   /** Bytes of what one run gives back and logs; the rest is cut. */
   most: number
-  /** It may come from anywhere: no regular expression that could take forever. */
+  /** It may come from anywhere: no regular expression that could take forever. `start` takes that for granted unless this is false. */
   foreign?: boolean
   /** Types may be in it: they are left out. */
   typescript?: boolean

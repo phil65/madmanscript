@@ -1,5 +1,14 @@
 import { expect, test } from 'bun:test'
-import { CodeError, codeOf, openFile, type RunEvent, type SavedRun, type Signal, type Tool } from '../src/index.js'
+import {
+  CodeError,
+  codeOf,
+  openFile,
+  type RunEvent,
+  type SavedRun,
+  type Signal,
+  type Tool,
+  warmup,
+} from '../src/index.js'
 
 const limits = { timeout: 2000, most: 20_000 }
 const clock = { ...limits, clock: true } as const
@@ -136,6 +145,14 @@ test('the function is running after two restores, with its own lines and logs', 
   await third.turn()
   third.answer('2')
   await expect(third.result).rejects.toMatchObject({ message: 'after', line: 5, logs: ['before'] })
+})
+
+test('a clock leaves the interpreter as it is, and a host can do without the guard', async () => {
+  const text = `const words = new RegExp('a+b'); return [words.test('aab'), typeof Buffer, typeof require('crypto').randomUUID()]`
+  const own = codeOf(text, { ...clock, foreign: false }).start()
+  expect(await own.result).toEqual([true, 'function', 'string'])
+  expect(() => codeOf(text, clock).start()).toThrow('there is no RegExp here')
+  await warmup()
 })
 
 test('a different file, broken bytes and a different build', async () => {

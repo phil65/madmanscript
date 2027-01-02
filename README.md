@@ -96,7 +96,7 @@ const file = await openFile(text, options)
 | Option | |
 | --- | --- |
 | `timeout` | milliseconds of computing for one run |
-| `clock?: true` | allow `Date`, `Math.random`, `crypto`, `AbortSignal` and `AbortController`. Changes [how a run waits](#waiting-saving-going-on) |
+| `clock?: true` | allow all that the interpreter has: `Date`, `Math.random`, `crypto`, `AbortSignal`, `Buffer` (not in browsers), its own modules. Changes [how a run waits](#waiting-saving-going-on) |
 | `most` | bytes of what comes back, and of each thing that is shown, asked or handed to a tool |
 | `functions?` | [functions of the host](#functions-of-the-host), also while reading the constants |
 | `during?` | names for one `make` only. Give their meanings as `functions` in that call |
@@ -330,6 +330,7 @@ Messages are written for whoever wrote the file, mostly an agent: what is wrong,
 | `codeOf(text, options)` | a bare program without exports and dice, as agents write them for one use. Gives `{ value, logs }` |
 | `optionsIn`, `optionFaults`, `valuesOf`, `schemaOf` | check what a file declares (`optionsIn(value, optionFields)`), check and fill in what is set, as a JSON Schema |
 | `chance(seed, name)` | the number behind the dice |
+| `warmup()` | for a process that runs many programs: await it once at the start. In Bun later programs run slower without it |
 | `madmanscript/options` | options and dice alone, without the interpreter: for a page that only shows a form |
 
 ```ts
@@ -344,7 +345,7 @@ finds the first line of the program in a stack.
 
 For a bare program that talks, use `codeOf(text, options).start({ tools, on, confirm, saved, functions, data, log })`.
 All fields are optional. This gives the same `FileRun` and accepts the same `log` callback as `file.start`. Its `result` is the value the program
-returns. Here the regular expression guard is always on and the same rules as for files apply, including replay by
+returns. Here the regular expression guard is on unless you set `foreign: false` (for a process you can kill), and the same rules as for files apply, including replay by
 default. Set `clock: true` in `codeOf` to allow the clock in `start`.
 
 ```ts
