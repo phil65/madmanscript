@@ -6,7 +6,7 @@ set -eu
 # the manifest cleanly here and verify both the pinned git commit and the src tree SHA-256.
 
 COMMIT="1796b241abb4c45d58da9354e2e6fb247d018ed4"
-SRC_TREE_SHA256="2fc10c622505e651207b6ef3d2987c4ae8915f5204629b62c44f1f02994dd501"
+SRC_TREE_SHA256="dbc70fa565e22ce4fab1b8d38aa23d1efaec43c6e23a35783499646ba878e915"
 REPO="https://github.com/anomalyco/psychoscript.git"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -26,7 +26,7 @@ compute_tree_hash() {
     [ -d "$dir" ] || return 1
     (
         cd "$dir"
-        LC_ALL=C find . -type f | sort | while IFS= read -r rel; do
+        LC_ALL=C find . -type f | LC_ALL=C sort | while IFS= read -r rel; do
             hash_cmd "$rel"
         done
     ) | hash_cmd | awk '{print $1}'
