@@ -1,6 +1,6 @@
 {
   "name": "madmanscript",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "One-file programs for agents: they say what they are, run without any reach, and can ask and show things while they run",
   "license": "MIT",
   "repository": {

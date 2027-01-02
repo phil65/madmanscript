@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-02
+
 - `warmup()`, for a process that runs many programs.
 - `codeOf(text, { foreign: false }).start(…)` does without the guard for regular expressions, for hosts that can kill the process.
 - `codeOf(text, { talk: false }).start(…)` gives a program its tools, but no `ask` or `show`: both names are free for it and for a tool.
