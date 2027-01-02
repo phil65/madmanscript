@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- `warmup()`, for a process that runs many programs.
+- `codeOf(text, { foreign: false }).start(…)` does without the guard for regular expressions, for hosts that can kill the process.
+- With `clock: true` the program has all that the interpreter has, `Buffer` and its own modules (`require('crypto')`), too.
+
 ## [0.5.0] - 2027-01-02
 
 - **Breaking** — `run.save()` now returns `Promise<SavedRun>`. Use `await run.save()`. Runs saved by 0.4 still replay.

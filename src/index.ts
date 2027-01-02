@@ -23,6 +23,7 @@ export {
   type Run,
   type RunOptions,
   type Signal,
+  warmup,
 } from './code.js'
 export {
   type Code,
