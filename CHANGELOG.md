@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-02
+
 - **Breaking** — `run.save()` now returns `Promise<SavedRun>`. Use `await run.save()`. Runs saved by 0.4 still replay.
 - Tools receive `{ id, signal }` as a second argument. Functions taking only the input still work. New saves keep
   the original tool names across changes to the host's tools. A missing tool throws when called.
