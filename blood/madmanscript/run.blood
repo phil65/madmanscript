@@ -177,6 +177,7 @@ pub struct RunSession {
     priv main_name: str
     priv is_bare: bool
     priv gen_opts: GeneratorOptions
+    priv bare_code_opts: Option<CodeOptions>
     priv input_val: std.json.Value
     priv seed: str
     priv settings_val: std.json.Value
@@ -194,6 +195,7 @@ pub struct RunSession {
 }
 
 /// Starts a talking run on a bare JS/TS snippet (without `export default`), matching `codeOf(...).start(...)`.
+/// Preserves all caller `CodeOptions` (`max_heap_bytes`, `max_steps`, `timeout_ms`, `before`, `after`, `typescript`, etc.).
 pub fn start_code(
     source: str,
     options: CodeOptions,
@@ -203,14 +205,16 @@ pub fn start_code(
     let gen_opts: GeneratorOptions = GeneratorOptions.new(options.timeout_ms, options.most)
     gen_opts.clock = options.clock
     gen_opts.max_steps = options.max_steps
+    gen_opts.max_heap_bytes = options.max_heap_bytes
     gen_opts.trusted = !options.foreign
-    let tool_names: Vec<str> = resolve_initial_tools(start_opts)?
-    let session: RunSession = init_session(
+    let tool_names: Vec<str> = resolve_initial_tools(start_opts, options.clock)?
+    init_session(
         source,
         source,
         "",
         true,
         gen_opts,
+        .Some(options.clone()),
         json_object_from_map(input_data),
         "0",
         json_object([]),
@@ -219,7 +223,6 @@ pub fn start_code(
         tool_names,
         start_opts.saved,
     )?
-    session
 }
 
 /// Starts a talking run for an opened madmanscript file (`OpenFile.start`).
@@ -232,7 +235,7 @@ pub fn start_file_run(
     gives: Option<Ports>,
     start_opts: StartOptions,
 ) -> RunSession fails { CodeError } {
-    let tool_names: Vec<str> = resolve_initial_tools(start_opts)?
+    let tool_names: Vec<str> = resolve_initial_tools(start_opts, gen_opts.clock)?
     let talk_before: str = build_talk_prelude(tool_names, start_opts.talk)
     let gen: Generator = generator_extended(source, gen_opts, talk_before, [RUN_CALL_FN, RUN_SHOW_FN])?
     init_session(
@@ -241,6 +244,7 @@ pub fn start_file_run(
         gen.main_name,
         false,
         gen_opts,
+        .None,
         input_val,
         seed,
         settings_val,
@@ -263,20 +267,34 @@ pub fn RunSession.step(mut s: RunSession) needs { Host, Tools, Kinds } {
             s.tool_names = move svc_tools
         }
     }
+    let allowed_tools: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0..s.tool_names.len() {
+        let _ = allowed_tools.insert(s.tool_names[i].clone())
+    }
     let talk_before: str = build_talk_prelude(s.tool_names, s.talk)
     let base_before: str = if s.gen_opts.clock { "" } else { steady_prelude_js() }
+    let caller_before: str = match s.bare_code_opts {
+        .Some(ref_opts) => ref_opts.before.clone(),
+        .None => "",
+    }
     let full_before: str = if s.is_bare {
-        "${base_before}${talk_before}"
+        "${base_before}${talk_before}${caller_before}"
     } else {
         "${base_before}${dice_prelude_js()}${talk_before}"
     }
-    let guard_len: u64 = if !s.gen_opts.trusted { regex_guard_js("__madmanscript_check_regex__").len() } else { 0u64 }
+    let effective_foreign: bool = match s.bare_code_opts {
+        .Some(ref_opts) => ref_opts.foreign,
+        .None => !s.gen_opts.trusted,
+    }
+    let guard_len: u64 = if effective_foreign { regex_guard_js("__madmanscript_check_regex__").len() } else { 0u64 }
     let total_before_len: u64 = guard_len + full_before.len()
     let source_lines: u32 = count_lines(s.source)
+    let begin_fn: str = begin_fn_name_for(s.stripped_source)
 
     let init_state: RunStepState = RunStepState {
         most: s.gen_opts.most,
         talk: s.talk,
+        allowed_tools: move allowed_tools,
         before_len: total_before_len,
         source_lines: source_lines,
         call_seq: 0u64,
@@ -291,26 +309,26 @@ pub fn RunSession.step(mut s: RunSession) needs { Host, Tools, Kinds } {
 
     let step_res: (Result<CodeResult, CodeError>, RunStepState) = provide {
         RunStepCtrlMem(init_state),
-        RunTalkHost(Dice.new(s.seed), build_refused_map(s.gen_opts)),
+        RunTalkHost(begin_fn, Dice.new(s.seed), build_refused_map(s.gen_opts)),
     } {
         let exec_res: Result<CodeResult, CodeError> = try {
             if s.is_bare {
-                let code_opts: CodeOptions = CodeOptions.new(s.gen_opts.timeout_ms, s.gen_opts.most)
-                code_opts.clock = s.gen_opts.clock
-                code_opts.max_steps = s.gen_opts.max_steps
-                code_opts.foreign = !s.gen_opts.trusted
-                code_opts.typescript = true
+                let code_opts: CodeOptions = match s.bare_code_opts {
+                    .Some(co) => co.clone(),
+                    .None => CodeOptions.new(s.gen_opts.timeout_ms, s.gen_opts.most),
+                }
                 code_opts.before = full_before
                 let code_in: CodeInput = CodeInput {
-                    host_fns: build_talk_host_fns(s.gen_opts),
+                    host_fns: build_talk_host_fns(s.gen_opts, begin_fn),
                     data: json_obj_to_map(s.input_val),
                 }
                 run_code(s.source, code_opts, code_in)?
             } else {
-                let after: str = "if (typeof ${s.main_name} !== 'function') throw new Error('what \"export default\" stands before is no function'); ${HOST_BEGIN_FN}(); return ${s.main_name}(${HOST_DATA_VAR}.input, ${HOST_DICE_VAR}, ${HOST_DATA_VAR}.settings, null)"
+                let after: str = "if (typeof ${s.main_name} !== 'function') throw new Error('what \"export default\" stands before is no function'); ${begin_fn}(); return ${s.main_name}(${HOST_DATA_VAR}.input, ${HOST_DICE_VAR}, ${HOST_DATA_VAR}.settings, null)"
                 let code_opts: CodeOptions = CodeOptions.new(s.gen_opts.timeout_ms, s.gen_opts.most)
                 code_opts.clock = s.gen_opts.clock
                 code_opts.max_steps = s.gen_opts.max_steps
+                code_opts.max_heap_bytes = s.gen_opts.max_heap_bytes
                 code_opts.foreign = !s.gen_opts.trusted
                 code_opts.typescript = true
                 code_opts.before = full_before
@@ -323,7 +341,7 @@ pub fn RunSession.step(mut s: RunSession) needs { Host, Tools, Kinds } {
                     ("more", json_null()),
                 ]))
                 let code_in: CodeInput = CodeInput {
-                    host_fns: build_talk_host_fns(s.gen_opts),
+                    host_fns: build_talk_host_fns(s.gen_opts, begin_fn),
                     data: move data_map,
                 }
                 run_code(s.stripped_source, code_opts, code_in)?
@@ -492,7 +510,17 @@ pub fn RunSession.decline(mut s: RunSession, id: str) needs { Host, Tools, Kinds
 }
 
 /// Captures a plain JSON-serializable `SavedRun` containing all completed calls so far.
-pub fn RunSession.save(mut s: RunSession, stop_after: bool) -> SavedRun {
+/// Fails without stopping the run when `clock: true`, since clock runs cannot be replayed from start.
+pub fn RunSession.save(mut s: RunSession, stop_after: bool) -> SavedRun fails { CodeError } {
+    if s.gen_opts.clock {
+        fail CodeError {
+            message: "cannot save a run with clock: true in replay mode: omit clock to save and resume",
+            line: .None,
+            kind: ErrorKind.Run,
+            logs: s.logs.clone(),
+            column: .None,
+        }
+    }
     let calls: Vec<SavedCall> = []
     for i in 0..s.history_order.len() {
         if s.history.get_cloned(s.history_order[i]) is .Some(c) {
@@ -532,6 +560,7 @@ pub fn RunSession.stop(mut s: RunSession) {
 priv struct RunStepState {
     pub most: u64
     pub talk: bool
+    pub allowed_tools: std.BTreeSet<str>
     pub before_len: u64
     pub source_lines: u32
     pub call_seq: u64
@@ -566,6 +595,12 @@ priv layer RunStepCtrlMem(init: RunStepState): RunStepCtrl needs { Tools } {
             let id: str = "${s.call_seq}"
             let line: Option<u32> = line_in_stack(stack, s.before_len, s.source_lines)
             let is_question: bool = name == RUN_ASK_NAME && s.talk
+
+            // Enforce the run's advertised tool allowlist at the Blood dispatch boundary so untrusted JS
+            // calling `__mms_talk_call__` directly can never invoke an unadvertised host tool.
+            if !is_question && !s.allowed_tools.contains(name) {
+                return HostOutcome.Fail { message: "unknown tool \"${name}\"" }
+            }
 
             // Validate ask arguments before checking size or replay
             let parsed_fields: Fields = Fields.empty()
@@ -734,9 +769,9 @@ priv layer RunStepCtrlMem(init: RunStepState): RunStepCtrl needs { Tools } {
     }
 }
 
-priv layer RunTalkHost(dice: Dice, refused: std.BTreeMap<str, str>): Host needs { Host, RunStepCtrl } {
+priv layer RunTalkHost(begin_fn: str, dice: Dice, refused: std.BTreeMap<str, str>): Host needs { Host, RunStepCtrl } {
     fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome {
-        if name == HOST_BEGIN_FN {
+        if name == begin_fn {
             return HostOutcome.Value { value: json_null() }
         }
         if name == HOST_ROLL_FN {
@@ -770,11 +805,38 @@ priv layer RunTalkHost(dice: Dice, refused: std.BTreeMap<str, str>): Host needs 
     }
 }
 
-priv fn resolve_initial_tools(start_opts: StartOptions) -> Vec<str> fails { CodeError } {
+priv fn resolve_initial_tools(start_opts: StartOptions, clock: bool) -> Vec<str> fails { CodeError } {
     if start_opts.saved is .Some(saved) {
-        if saved.version != 0u64 {
+        if saved.version == 0u64 && clock {
+            fail CodeError {
+                message: "this run was saved without a clock: omit clock to go on",
+                line: .None,
+                kind: ErrorKind.Run,
+                logs: [],
+                column: .None,
+            }
+        }
+        if saved.version == 1u64 && !clock {
             fail CodeError {
                 message: "this run was saved with a clock: set clock: true to go on",
+                line: .None,
+                kind: ErrorKind.Run,
+                logs: [],
+                column: .None,
+            }
+        }
+        if saved.version == 1u64 && clock {
+            fail CodeError {
+                message: "clock snapshots (version 1) are not supported in replay mode: start again without saved",
+                line: .None,
+                kind: ErrorKind.Outdated,
+                logs: [],
+                column: .None,
+            }
+        }
+        if saved.version != 0u64 {
+            fail CodeError {
+                message: "the saved run is broken: start it again without saved",
                 line: .None,
                 kind: ErrorKind.Run,
                 logs: [],
@@ -794,6 +856,7 @@ priv fn init_session(
     main_name: str,
     is_bare: bool,
     gen_opts: GeneratorOptions,
+    bare_code_opts: Option<CodeOptions>,
     input_val: std.json.Value,
     seed: str,
     settings_val: std.json.Value,
@@ -826,6 +889,7 @@ priv fn init_session(
         main_name: main_name.clone(),
         is_bare: is_bare,
         gen_opts: gen_opts.clone(),
+        bare_code_opts: bare_code_opts.clone(),
         input_val: input_val.clone(),
         seed: seed.clone(),
         settings_val: settings_val.clone(),
@@ -895,7 +959,7 @@ priv fn outcome_to_host(outcome: CallOutcome, name: str, is_question: bool) -> H
 priv fn build_ask_input_json(message: str, fields: Fields, view: Option<std.json.Value>) -> std.json.Value {
     let entries: Vec<(str, std.json.Value)> = [
         ("message", json_str(message)),
-        ("fields", ask_schema_of(fields).properties),
+        ("fields", fields.to_json()),
     ]
     if view is .Some(v) {
         entries.push(("view", v.clone()))
@@ -961,15 +1025,17 @@ priv fn build_tools_js_object(tool_names: Vec<str>) -> str {
     "{ ${std.text.join(parts, ", ")} }"
 }
 
-priv fn build_talk_host_fns(opts: GeneratorOptions) -> Vec<str> {
-    let fns: Vec<str> = [HOST_BEGIN_FN, HOST_ROLL_FN, RUN_CALL_FN, RUN_SHOW_FN]
+priv fn build_talk_host_fns(opts: GeneratorOptions, begin_fn: str) -> Vec<str> {
+    let fns: Vec<str> = [begin_fn.clone(), HOST_ROLL_FN, RUN_CALL_FN, RUN_SHOW_FN]
     for i in 0..opts.host_fns.len() {
-        fns.push(opts.host_fns[i].clone())
+        if !fns.contains(opts.host_fns[i]) {
+            fns.push(opts.host_fns[i].clone())
+        }
     }
     let refused: std.BTreeMap<str, str> = build_refused_map(opts)
     let rkeys: Vec<str> = refused.keys_cloned()
     for i in 0..rkeys.len() {
-        if !vec_contains_str(fns, rkeys[i]) {
+        if !fns.contains(rkeys[i]) {
             fns.push(rkeys[i].clone())
         }
     }

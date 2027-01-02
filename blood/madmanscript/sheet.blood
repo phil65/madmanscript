@@ -137,7 +137,7 @@ pub fn parse_sheet_options(raw: std.json.Value) -> SheetOptions fails { SheetErr
     let allowed: Vec<str> = ["columns", "labels", "gap", "large", "crop", "background", "title", "for", "longest"]
     let keys: Vec<str> = json_object_keys(raw)
     for i in 0..keys.len() {
-        if !vec_contains_str(allowed, keys[i]) {
+        if !allowed.contains(keys[i]) {
             fail SheetError { message: "unknown sheet option \"${keys[i]}\", use ${std.text.join(allowed, ", ")}" }
         }
     }

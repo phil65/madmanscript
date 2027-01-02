@@ -504,7 +504,7 @@ pub fn open_graph(plan: GraphPlan, options: GraphOptions) -> Graph needs { Host,
         // Reject talking globals in graph files
         let talking: Vec<str> = ["ask", "show", "tools"]
         for ti in 0..talking.len() {
-            if vec_contains_str(file.globals, talking[ti]) {
+            if file.globals.contains(talking[ti]) {
                 faults.push(GraphFault {
                     node: .Some(name.clone()),
                     input: .None,
@@ -1037,7 +1037,7 @@ priv fn topo_visit(name: str, nodes: std.BTreeMap<str, GraphNode>, path: Vec<str
             return .Some(move cycle)
         }
     }
-    if vec_contains_str(order, name) {
+    if order.contains(name) {
         return .None
     }
     let node: GraphNode = match nodes.get_cloned(name) {

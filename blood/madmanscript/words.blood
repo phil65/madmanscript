@@ -370,12 +370,3 @@ priv fn json_str_list(v: std.json.Value) -> Option<Vec<str>> {
 priv fn format_f64_clean(n: f64) -> str {
     json_f64(n).encode()
 }
-
-priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
-    for i in 0..xs.len() {
-        if xs[i] == target {
-            return true
-        }
-    }
-    false
-}

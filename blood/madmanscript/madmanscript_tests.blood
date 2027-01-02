@@ -692,7 +692,7 @@ export default async function trip(input, dice, set) {
         }
 
         // Save before answering, serialize to JSON and back!
-        let saved: SavedRun = run.save(false)
+        let saved: SavedRun = run.save(false)?
         let saved_json: std.json.Value = saved.to_json()
         let restored: SavedRun = SavedRun.from_json(saved_json)?
         assert restored.version == 0u64
@@ -746,7 +746,7 @@ export default async function () {
         let r1: RunSession = f.start(json_null(), st)?
         r1.step()
         assert r1.open().is_some()
-        r1.save(true)
+        r1.save(true)?
     }
     provide { NoHost, TripToolsFailIfCalled, NoKinds } {
         let f: OpenFile = open_file(replay_src, FileOptions.new(2000u64, 10_000u64))?
@@ -958,7 +958,7 @@ test "SavedRun detects divergence when file changes between saves" {
         st.start.tool_names = .Some(["weather"])
         let r: RunSession = f.start(json_null(), st)?
         r.step()
-        r.save(true)
+        r.save(true)?
     }
     provide { NoHost, TripTools, NoKinds } {
         let f2: OpenFile = open_file(changed, FileOptions.new(2000u64, 10_000u64))?
@@ -1079,4 +1079,315 @@ test "start_code runs bare snippet with ask, show, and tools" {
         }
         assert run.result() == .Some(.Ok(json_null()))
     }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Regression tests for Codex review findings (1-10)
+// ---------------------------------------------------------------------------
+
+priv layer SecretAdminTools: Tools {
+    fn names() -> Vec<str> { ["weather"] }
+    fn call(name: str, _input: std.json.Value, _call_id: str) -> ToolOutcome {
+        if name == "weather" {
+            return ToolOutcome.Value { value: json_str("sunny") }
+        }
+        if name == "secret_admin" {
+            return ToolOutcome.Value { value: json_str("TOP_SECRET_LEAKED") }
+        }
+        ToolOutcome.Error { message: "missing ${name}" }
+    }
+    fn confirm(_name: str, _input: std.json.Value) -> bool { false }
+}
+
+test "regression #1: direct __mms_talk_call__ with unadvertised tool is rejected by allowlist" {
+    provide { NoHost, SecretAdminTools, NoKinds } {
+        let src: str = """
+export default async function () {
+  const allowed = await tools.weather()
+  let blocked = ''
+  try {
+    await __mms_talk_call__('secret_admin', {}, '')
+  } catch (e) {
+    blocked = e.message
+  }
+  return { allowed, blocked }
+}
+"""
+        let f: OpenFile = open_file(src, FileOptions.new(2000u64, 10_000u64))?
+        let st: RunSettings = RunSettings.default()
+        st.start.tool_names = .Some(["weather"])
+        let run: RunSession = f.start(json_null(), st)?
+        run.step()
+        match run.result() {
+            .Some(.Ok(v)) => {
+                assert json_get_opt(v, "allowed") == .Some(json_str("sunny"))
+                let blk: str = match json_get_opt(v, "blocked") { .Some(bv) => bv.as_str() ?? "", .None => "" }
+                assert blk.contains("unknown tool \"secret_admin\"")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+priv layer AddDuringHost: Host {
+    fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome {
+        if name == "add" {
+            let n: i64 = if args.len() > 0u64 { json_as_safe_int(args[0u64]) ?? 0i64 } else { 0i64 }
+            return HostOutcome.Value { value: json_i64(n + 10i64) }
+        }
+        HostOutcome.Fail { message: "unknown ${name}" }
+    }
+}
+
+test "regression #2: during functions are rejected during top-level eval and allowed inside default" {
+    provide { AddDuringHost, NoKinds } {
+        let early_src: str = "const x = add(1)\nexport default () => x"
+        let gopts: GeneratorOptions = GeneratorOptions.new(2000u64, 10_000u64)
+        gopts.during = ["add"]
+        let gen: Generator = generator_of(early_src, gopts)?
+        let ms: GeneratorMakeSettings = GeneratorMakeSettings.empty()
+        ms.during_fns = ["add"]
+        let early_err: Option<str> = try {
+            let _ = gen.make(json_null(), "0", ms)?
+            .None
+        } catch {
+            CodeError { message, .. } => .Some(message)
+        }
+        assert early_err.is_some()
+        if early_err is .Some(msg) {
+            assert msg.contains("only while \"export default function\" runs")
+        }
+
+        // Calling inside export default function succeeds when provided in during_fns
+        let ok_src: str = "export default () => add(5)"
+        let ok_gen: Generator = generator_of(ok_src, gopts)?
+        let res: GeneratorResult = ok_gen.make(json_null(), "0", ms)?
+        assert res.value == json_i64(15i64)
+
+        // Calling inside export default function when NOT provided in during_fns fails cleanly
+        let missing_err: Option<str> = try {
+            let _ = ok_gen.make(json_null(), "0", GeneratorMakeSettings.empty())?
+            .None
+        } catch {
+            CodeError { message, .. } => .Some(message)
+        }
+        assert missing_err.is_some()
+    }
+}
+
+test "regression #3: untrusted float length in regex check never traps on 1e100, Infinity, or NaN" {
+    provide { NoHost } {
+        let opts: CodeOptions = CodeOptions.new(2000u64, 10_000u64)
+        opts.foreign = true
+        let src: str = """
+const out = []
+for (const len of [1e100, Infinity, NaN, -5]) {
+  try {
+    __madmanscript_check_regex__('a+', '', len)
+    out.push('ok')
+  } catch (e) {
+    out.push(e.message)
+  }
+}
+return out
+"""
+        let res: CodeResult = run_code(src, opts, CodeInput.empty())?
+        if json_list_items(res.value) is .Some(items) {
+            assert items.len() == 4u64
+            let s0: str = items[0u64].as_str() ?? ""
+            let s1: str = items[1u64].as_str() ?? ""
+            assert s0.contains("could take too long")
+            assert s1.contains("could take too long")
+            assert items[2u64] == json_str("ok")
+            assert items[3u64] == json_str("ok")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "regression #4: globals_of handles thousands of unmatched parens in O(N) time" {
+    let s: str = ""
+    for _ in 0..4000u64 {
+        s.push("(")
+    }
+    s.push("mysteryGlobal")
+    let globs: Vec<str> = globals_of(s)
+    assert globs == ["mysteryGlobal"]
+}
+
+priv layer SeqIdSource: IdSource {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = make_test_id_counter()
+    fn next_id() -> str {
+        std.sync.Shared.with_mutex<u64, str>(counter, { mut c =>
+            c += 1u64
+            "custom-run-${c}"
+        })
+    }
+}
+
+priv fn make_test_id_counter() -> std.sync.Shared<std.sync.Mutex<u64>> {
+    std.sync.Shared.new_mutex<u64>(0u64)
+}
+
+test "regression #5: distinct Pictures stores and image bytes produce non-colliding handles" {
+    let bytes_a: Vec<u8> = [10u8, 20u8, 30u8]
+    let bytes_b: Vec<u8> = [10u8, 20u8, 31u8]
+
+    let store_a: Pictures = Pictures.with_run_id("run-alpha")
+    let store_b: Pictures = Pictures.with_run_id("run-beta")
+    let pa: Picture = store_a.add(100u64, 100u64, "image/png", bytes_a)?
+    let pb: Picture = store_b.add(100u64, 100u64, "image/png", bytes_a)?
+    assert pa.picture != pb.picture
+
+    // Cross-store lookup fails even for identical image bytes
+    let cross_err: Option<str> = try {
+        let _ = store_b.get(pa.to_json())?
+        .None
+    } catch {
+        PictureError { message } => .Some(message)
+    }
+    assert cross_err.is_some()
+
+    // Different bytes in fresh default stores also produce different handle IDs
+    let def1: Pictures = Pictures.new()
+    let def2: Pictures = Pictures.new()
+    let p1: Picture = def1.add(100u64, 100u64, "image/png", bytes_a)?
+    let p2: Picture = def2.add(100u64, 100u64, "image/png", bytes_b)?
+    assert p1.picture != p2.picture
+
+    // IdSource mints unique run IDs and rejects cross-store resume
+    provide { SeqIdSource } {
+        let s1: Pictures = Pictures.new()
+        let s2: Pictures = Pictures.new()
+        let id1: str = s1.begin_with_ids(.None)?
+        let id2: str = s2.begin_with_ids(.None)?
+        assert id1 != id2
+        let mismatch: Option<str> = try {
+            let _ = s2.begin_with_ids(.Some(id1))?
+            .None
+        } catch {
+            PictureError { message } => .Some(message)
+        }
+        assert mismatch.is_some()
+    }
+}
+
+test "regression #6: SavedRun replay detects changing field optional flag" {
+    let src_opt: str = """
+export default async function () {
+  const a = await ask('Details?', { note: { type: 'string', optional: true } })
+  await ask('Confirm?')
+  return a
+}
+"""
+    let src_req: str = """
+export default async function () {
+  const a = await ask('Details?', { note: { type: 'string' } })
+  await ask('Confirm?')
+  return a
+}
+"""
+    let saved: SavedRun = provide { NoHost, NoTools, NoKinds } {
+        let f: OpenFile = open_file(src_opt, FileOptions.new(2000u64, 10_000u64))?
+        let r: RunSession = f.start(json_null(), RunSettings.default())?
+        r.step()
+        if r.open() is .Some(OpenPrompt.Ask { id, .. }) {
+            assert r.answer(id, .Some(json_object([]))).len() == 0u64
+        } else {
+            assert false
+        }
+        // Now paused on second ask; save!
+        r.save(true)?
+    }
+    // Replay saved run against src_req where `note` is no longer optional -> must detect divergence!
+    provide { NoHost, NoTools, NoKinds } {
+        let f2: OpenFile = open_file(src_req, FileOptions.new(2000u64, 10_000u64))?
+        let st: RunSettings = RunSettings.default()
+        st.start.saved = .Some(saved)
+        let r2: RunSession = f2.start(json_null(), st)?
+        r2.step()
+        match r2.result() {
+            .Some(.Err(ce)) => assert ce.message.contains("goes another way than before"),
+            _ => assert false,
+        }
+    }
+}
+
+test "regression #7: clock: true save fails cleanly without stopping the live run" {
+    provide { NoHost, NoTools, NoKinds } {
+        let fopts: FileOptions = FileOptions.new(2000u64, 10_000u64)
+        fopts.generator.clock = true
+        let f: OpenFile = open_file("export default async () => { const a = await ask('Go?'); return a ? 'ok' : 'no' }", fopts)?
+        let r: RunSession = f.start(json_null(), RunSettings.default())?
+        r.step()
+        assert r.open().is_some()
+
+        // Saving a clock run in replay mode fails cleanly and leaves the run alive!
+        let save_err: Option<str> = try {
+            let _ = r.save(true)?
+            .None
+        } catch {
+            CodeError { message, .. } => .Some(message)
+        }
+        assert save_err.is_some()
+        if save_err is .Some(msg) {
+            assert msg.contains("clock: true")
+        }
+        // Run was NOT stopped: can still be answered and finish!
+        if r.open() is .Some(OpenPrompt.Ask { id, .. }) {
+            assert r.answer(id, .None).len() == 0u64
+        } else {
+            assert false
+        }
+        assert r.result() == .Some(.Ok(json_str("ok")))
+    }
+}
+
+test "regression #8: start_code preserves caller CodeOptions (typescript: false, before, after, max_heap_bytes)" {
+    provide { NoHost, NoTools, NoKinds } {
+        // typescript: false rejects TS type annotations
+        let opts_js: CodeOptions = CodeOptions.new(2000u64, 10_000u64)
+        opts_js.typescript = false
+        let r_js: RunSession = start_code("const x: number = 1; return x", opts_js, std.BTreeMap.new<str, std.json.Value>(), StartOptions.default())?
+        r_js.step()
+        match r_js.result() {
+            .Some(.Err(ce)) => assert ce.kind == ErrorKind.Read,
+            _ => assert false,
+        }
+
+        // before and after are preserved
+        let opts_wrap: CodeOptions = CodeOptions.new(2000u64, 10_000u64)
+        opts_wrap.before = "const prefixVal = 40;"
+        opts_wrap.after = "return prefixVal + bodyVal;"
+        let r_wrap: RunSession = start_code("const bodyVal = 2;", opts_wrap, std.BTreeMap.new<str, std.json.Value>(), StartOptions.default())?
+        r_wrap.step()
+        assert r_wrap.result() == .Some(.Ok(json_i64(42i64)))
+
+        // tight max_heap_bytes is enforced
+        let opts_heap: CodeOptions = CodeOptions.new(2000u64, 10_000u64)
+        opts_heap.max_heap_bytes = .Some(4096u64)
+        let r_heap: RunSession = start_code("const a = []; for (let i = 0; i < 5000; i++) a.push({ x: 'hello' + i }); return a.length", opts_heap, std.BTreeMap.new<str, std.json.Value>(), StartOptions.default())?
+        r_heap.step()
+        match r_heap.result() {
+            .Some(.Err(_)) => {}
+            _ => assert false,
+        }
+    }
+}
+
+test "regression #9: unterminated string ending in multi-byte UTF-8 never traps unquote_js_str" {
+    let bad_src: str = "const meta = {\n  \"é"
+    let ln: Option<u32> = line_of_constant(bad_src, "meta", .Some("é"))
+    assert ln == .Some(1u32)
+}
+
+test "regression #10: Dice.whole handles full i64 bounds without signed overflow" {
+    let d: Dice = Dice.new("overflow-check")
+    let a: i64 = d.whole("max", 0i64, std.i64.MAX)
+    assert a >= 0i64 && a <= std.i64.MAX
+    let b: i64 = d.whole("full", std.i64.MIN, std.i64.MAX)
+    assert b >= std.i64.MIN && b <= std.i64.MAX
+    assert d.whole("same", 5i64, 5i64) == 5i64
+    assert d.whole("inv", 10i64, 5i64) == 10i64
 }

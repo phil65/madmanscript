@@ -3,17 +3,41 @@ set -eu
 
 # Stages anomalyco/psychoscript's pure-Blood VM into git-ignored blood/vendor/psychoscript.
 # Upstream blood/psychoscript/package.blood omits `source: .Blood` on `regex`, so we write
-# the manifest cleanly here and stamp VERSION so repeated runs are instant no-ops.
+# the manifest cleanly here and verify both the pinned git commit and the src tree SHA-256.
 
 COMMIT="1796b241abb4c45d58da9354e2e6fb247d018ed4"
+SRC_TREE_SHA256="2fc10c622505e651207b6ef3d2987c4ae8915f5204629b62c44f1f02994dd501"
 REPO="https://github.com/anomalyco/psychoscript.git"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/vendor/psychoscript"
 STAMP="$DEST/VERSION"
 
+hash_cmd() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$@"
+    else
+        shasum -a 256 "$@"
+    fi
+}
+
+compute_tree_hash() {
+    dir="$1"
+    [ -d "$dir" ] || return 1
+    (
+        cd "$dir"
+        LC_ALL=C find . -type f | sort | while IFS= read -r rel; do
+            hash_cmd "$rel"
+        done
+    ) | hash_cmd | awk '{print $1}'
+}
+
 if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$COMMIT" ] && [ -d "$DEST/src" ] && [ -f "$DEST/package.blood" ]; then
-    exit 0
+    CACHED_TREE="$(compute_tree_hash "$DEST/src" || true)"
+    if [ "$CACHED_TREE" = "$SRC_TREE_SHA256" ]; then
+        exit 0
+    fi
+    echo "psychoscript cache digest mismatch (got ${CACHED_TREE:-missing}); re-staging from $COMMIT" >&2
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/psychoscript-fetch.XXXXXX")"
@@ -32,6 +56,12 @@ git -C "$TMP" checkout -q FETCH_HEAD
 ACTUAL="$(git -C "$TMP" rev-parse HEAD)"
 if [ "$ACTUAL" != "$COMMIT" ]; then
     echo "expected psychoscript commit $COMMIT, got $ACTUAL" >&2
+    exit 1
+fi
+
+STAGED_TREE="$(compute_tree_hash "$TMP/blood/psychoscript/src")"
+if [ "$STAGED_TREE" != "$SRC_TREE_SHA256" ]; then
+    echo "expected psychoscript src tree digest $SRC_TREE_SHA256, got $STAGED_TREE" >&2
     exit 1
 fi
 

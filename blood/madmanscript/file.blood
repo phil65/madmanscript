@@ -75,7 +75,7 @@ pub fn open_file(source: str, options: FileOptions) -> OpenFile needs { Host, Ki
     let gen: Generator = generator_of(source, options.generator)?
     let ask_names: Vec<str> = ["meta", "options", "input", "gives"]
     for i in 0..options.exports.len() {
-        if !vec_contains_str(ask_names, options.exports[i]) {
+        if !ask_names.contains(options.exports[i]) {
             ask_names.push(options.exports[i].clone())
         }
     }
@@ -96,8 +96,8 @@ pub fn open_file(source: str, options: FileOptions) -> OpenFile needs { Host, Ki
             fail OptionsError.from_faults(move located)
         }
     }
-    let input_is_custom: bool = vec_contains_str(options.exports, "input")
-    let gives_is_custom: bool = vec_contains_str(options.exports, "gives")
+    let input_is_custom: bool = options.exports.contains("input")
+    let gives_is_custom: bool = options.exports.contains("gives")
     let input_ports: Option<Ports> = if !input_is_custom {
         parse_file_ports(gen, "input", all.get_cloned("input"))?
     } else {

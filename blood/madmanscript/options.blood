@@ -421,7 +421,7 @@ priv fn option_must_be(kind: OptionKind, v: std.json.Value) -> Option<str> {
             }
         }
         OptionKind.Enum { choices, .. } => {
-            if v.as_str() is .Some(s) && vec_contains_str(choices, s) {
+            if v.as_str() is .Some(s) && choices.contains(s) {
                 return .None
             }
             .Some(quoted(choices))
@@ -433,7 +433,7 @@ priv fn option_must_be(kind: OptionKind, v: std.json.Value) -> Option<str> {
             .Some("a color as #rrggbb, like #c8a27a")
         }
         OptionKind.EnumOrColor { choices, .. } => {
-            if v.as_str() is .Some(s) && (vec_contains_str(choices, s) || is_hex_color(s)) {
+            if v.as_str() is .Some(s) && (choices.contains(s) || is_hex_color(s)) {
                 return .None
             }
             let parts: Vec<str> = [std.json.encode(c) for c in choices]
@@ -489,7 +489,7 @@ priv fn parse_single_option(raw: std.json.Value, extra_fields: Vec<str>) -> Resu
     let raw_keys: Vec<str> = json_object_keys(raw)
     for i in 0..raw_keys.len() {
         let key: str = raw_keys[i].clone()
-        if !vec_contains_str(known, key) {
+        if !known.contains(key) {
             let like_opt: Option<str> = match option_meant(key) {
                 .Some(m) => .Some(m),
                 .None => {
@@ -502,7 +502,7 @@ priv fn parse_single_option(raw: std.json.Value, extra_fields: Vec<str>) -> Resu
                 }
             }
             let instead: str = match like_opt {
-                .Some(l) if vec_contains_str(known, l) => "did you mean \"${l}\"?",
+                .Some(l) if known.contains(l) => "did you mean \"${l}\"?",
                 _ => "there are ${std.text.join(known, ", ")}",
             }
             let article: str = if type_str == "integer" { "an" } else { "a" }

@@ -167,7 +167,7 @@ priv fn parse_single_port(raw: std.json.Value) -> Result<Port, str> needs { Kind
     let port_types: Vec<str> = ["string", "number", "integer", "boolean", "array", "object"]
     let type_str: str = match json_get_opt(raw, "type") {
         .Some(tv) => match tv.as_str() {
-            .Some(s) if vec_contains_str(port_types, s) => s,
+            .Some(s) if port_types.contains(s) => s,
             _ => return .Err("type must be ${quoted(port_types)}, or write { kind: '…' } for one of the host's, got ${got_value(tv)}"),
         },
         .None => return .Err("type must be ${quoted(port_types)}, or write { kind: '…' } for one of the host's, got nothing"),
@@ -245,7 +245,7 @@ priv fn check_object_ports(
         let given_keys: Vec<str> = json_object_keys(value)
         for i in 0..given_keys.len() {
             let k: str = given_keys[i].clone()
-            if !vec_contains_str(declared_names, k) {
+            if !declared_names.contains(k) {
                 let suggs: Vec<str> = closest(k, declared_names, 1u64)
                 let instead: str = if suggs.len() > 0u64 {
                     "did you mean \"${suggs[0u64]}\"?"

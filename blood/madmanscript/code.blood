@@ -183,7 +183,7 @@ pub fn run_code(source: str, options: CodeOptions, input: CodeInput) -> CodeResu
                 column: .None,
             }
         }
-        if vec_contains_str(globals_of(source), "RegExp") {
+        if globals_of(source).contains("RegExp") {
             fail CodeError {
                 message: NO_REGEXP,
                 line: .None,
@@ -384,10 +384,12 @@ pub fn line_of_constant(source: str, name: str, field: Option<str>) -> Option<u3
 }
 
 /// Scans `source` and returns identifiers referenced without a local declaration.
+/// Runs in O(N) time by precomputing matching delimiter indices in a single stack pass.
 pub fn globals_of(source: str) -> Vec<str> {
     let tokens: Vec<JsToken> = tokenize_js(source)
     let declared: std.BTreeSet<str> = std.BTreeSet.new<str>()
     let n: u64 = tokens.len()
+    let match_close: Vec<u64> = precompute_matching_delimiters(tokens)
     // First pass: collect locally declared identifiers (const/let/var/function/class/params/catch).
     let i: u64 = 0u64
     while i < n {
@@ -401,7 +403,12 @@ pub fn globals_of(source: str) -> Vec<str> {
                 if j < n && tokens[j].kind == TOK_IDENT {
                     let _ = declared.insert(tokens[j].text.clone())
                 } else if j < n && (tokens[j].kind == TOK_LBRACE || tokens[j].kind == TOK_LBRACKET) {
-                    collect_binding_idents(tokens, j, mut declared)
+                    let end_idx: u64 = match_close[j]
+                    if end_idx < n {
+                        collect_binding_idents_range(tokens, j + 1u64, end_idx, mut declared)
+                        i = end_idx + 1u64
+                        continue
+                    }
                 }
             } else if tok.text == "catch" && i + 2u64 < n && tokens[i + 1u64].kind == TOK_LPAREN && tokens[i + 2u64].kind == TOK_IDENT {
                 let _ = declared.insert(tokens[i + 2u64].text.clone())
@@ -409,8 +416,8 @@ pub fn globals_of(source: str) -> Vec<str> {
         }
         // Collect simple function / arrow parameters: `(a, b) =>` or `function f(a, b)`
         if tok.kind == TOK_LPAREN {
-            let close_idx: Option<u64> = find_matching_paren(tokens, i)
-            if close_idx is .Some(ci) {
+            let ci: u64 = match_close[i]
+            if ci < n {
                 let is_arrow: bool = ci + 1u64 < n && tokens[ci + 1u64].kind == TOK_PUNCT && tokens[ci + 1u64].text == "=>"
                 let is_fn_params: bool = (i >= 1u64 && tokens[i - 1u64].kind == TOK_IDENT && tokens[i - 1u64].text == "function")
                     || (i >= 2u64 && tokens[i - 2u64].kind == TOK_IDENT && tokens[i - 2u64].text == "function")
@@ -538,7 +545,15 @@ priv fn ps_value_to_str(v: ps.Value) -> str {
 
 priv fn ps_value_to_u64(v: ps.Value) -> u64 {
     match v {
-        ps.Value.Number { value } => if value > 0.0 && std.f64.is_finite(value) { value.to_u64() } else { 0u64 },
+        ps.Value.Number { value } => {
+            if std.f64.is_nan(value) || value <= 0.0 {
+                0u64
+            } else if !std.f64.is_finite(value) || value >= 9007199254740991.0 {
+                9007199254740991u64
+            } else {
+                value.to_u64()
+            }
+        }
         ps.Value.Labeled { value, .. } => ps_value_to_u64(value),
         _ => 0u64,
     }
@@ -812,37 +827,53 @@ priv fn tokenize_js(source: str) -> Vec<JsToken> {
 }
 
 priv fn unquote_js_str(s: str) -> str {
-    if s.len() >= 2u64 {
-        return s[1u64..(s.len() - 1u64)].clone()
+    let n: u64 = s.len()
+    if n >= 2u64 {
+        let first: u8 = s.byte(0u64)
+        let last: u8 = s.byte(n - 1u64)
+        if (first == 0x22u8 || first == 0x27u8 || first == 0x60u8) && last == first {
+            return s[1u64..(n - 1u64)].clone()
+        }
     }
     s.clone()
 }
 
-priv fn find_matching_paren(tokens: Vec<JsToken>, open_idx: u64) -> Option<u64> {
-    let depth: u32 = 0u32
-    for i in open_idx..tokens.len() {
-        if tokens[i].kind == TOK_LPAREN { depth += 1u32 }
-        else if tokens[i].kind == TOK_RPAREN {
-            depth -= 1u32
-            if depth == 0u32 { return .Some(i) }
+/// Precomputes matching closing delimiter indices for `(`, `{`, `[` in O(N) time.
+/// Unmatched positions keep the sentinel `tokens.len()`.
+priv fn precompute_matching_delimiters(tokens: Vec<JsToken>) -> Vec<u64> {
+    let n: u64 = tokens.len()
+    let matches: Vec<u64> = Vec.filled<u64>(n, n)
+    let stack: Vec<(u8, u64)> = []
+    for i in 0..n {
+        let k: u8 = tokens[i].kind
+        if k == TOK_LPAREN || k == TOK_LBRACE || k == TOK_LBRACKET {
+            stack.push((k, i))
+        } else if k == TOK_RPAREN || k == TOK_RBRACE || k == TOK_RBRACKET {
+            let want: u8 = if k == TOK_RPAREN {
+                TOK_LPAREN
+            } else if k == TOK_RBRACE {
+                TOK_LBRACE
+            } else {
+                TOK_LBRACKET
+            }
+            while stack.len() > 0u64 {
+                let top: (u8, u64) = stack.pop() ?? (0u8, n)
+                if top.0 == want {
+                    matches[top.1] = i
+                    break
+                }
+            }
         }
     }
-    .None
+    matches
 }
 
-priv fn collect_binding_idents(tokens: Vec<JsToken>, start_idx: u64, mut declared: std.BTreeSet<str>) {
-    let depth: u32 = 0u32
-    for i in start_idx..tokens.len() {
+priv fn collect_binding_idents_range(tokens: Vec<JsToken>, from: u64, to: u64, mut declared: std.BTreeSet<str>) {
+    for i in from..to {
         let t: JsToken = tokens[i].clone()
-        if t.kind == TOK_LBRACE || t.kind == TOK_LBRACKET { depth += 1u32; continue }
-        if t.kind == TOK_RBRACE || t.kind == TOK_RBRACKET {
-            depth -= 1u32
-            if depth == 0u32 { return }
-            continue
-        }
         if t.kind == TOK_IDENT {
             // In `{ a: b }`, `a` is property key, `b` is bound identifier.
-            if i + 1u64 < tokens.len() && tokens[i + 1u64].kind == TOK_PUNCT && tokens[i + 1u64].text == ":" {
+            if i + 1u64 < to && tokens[i + 1u64].kind == TOK_PUNCT && tokens[i + 1u64].text == ":" {
                 continue
             }
             let _ = declared.insert(t.text)

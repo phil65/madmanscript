@@ -79,7 +79,18 @@ priv struct PictureEntry {
     pub sheet: bool
 }
 
+/// Optional ID generator service for hosts that want freshly minted unique run IDs.
+/// Pure callers without an ID service can instead construct `Pictures.with_run_id(unique_run_id)`.
+pub service IdSource {
+    fn next_id() -> str
+}
+
 /// Per-run picture store keeping encoded bytes on the host while programs only see small handles.
+///
+/// Construct with `Pictures.with_run_id(unique_run_id)` (or bind via `Pictures.begin_with_ids` with
+/// an `IdSource`) so separate runs never collide. Each handle ID mixes `run_id`, sequence number,
+/// image metadata, and a SHA-256 digest of the encoded bytes so handles from different stores or
+/// different images cannot cross-authenticate.
 pub struct Pictures {
     priv stored: std.BTreeMap<str, PictureEntry>
     priv run_id: Option<str>
@@ -87,11 +98,23 @@ pub struct Pictures {
     priv total_bytes: u64
 }
 
-/// Creates a fresh empty `Pictures` store.
+/// Creates a fresh empty `Pictures` store with no bound run ID yet.
+/// For multi-run isolation, prefer `Pictures.with_run_id(unique_run_id)` or `Pictures.begin_with_ids`.
 pub fn Pictures.new() -> Pictures {
     Pictures {
         stored: std.BTreeMap.new<str, PictureEntry>(),
         run_id: .None,
+        next_seq: 0u64,
+        total_bytes: 0u64,
+    }
+}
+
+/// Creates a fresh `Pictures` store pre-bound to a caller-supplied unique `run_id`.
+/// Guarantees non-colliding handles and cross-run save rejection without extra capabilities.
+pub fn Pictures.with_run_id(run_id: str) -> Pictures {
+    Pictures {
+        stored: std.BTreeMap.new<str, PictureEntry>(),
+        run_id: .Some(run_id.clone()),
         next_seq: 0u64,
         total_bytes: 0u64,
     }
@@ -102,8 +125,44 @@ pub fn Pictures.size(p: Pictures) -> u64 {
     p.total_bytes
 }
 
-/// Binds this `Pictures` store to a run (or validates it matches a saved run identity).
+/// Binds this `Pictures` store to a run using a caller-supplied `run_id` or validates a saved run ID.
+/// When `p` was constructed via `Pictures.with_run_id(id)` and `saved` is `.None`, returns `id`
+/// if unused; otherwise enforces `p.run_id == saved` (except empty save `""` on an empty store).
 pub fn Pictures.begin(mut p: Pictures, saved: Option<str>) -> str fails { PictureError } {
+    let empty_ok: bool = saved == .Some("") && p.total_bytes == 0u64
+    if saved is .Some(_) {
+        if !empty_ok && p.run_id != saved {
+            fail PictureError {
+                message: "these pictures belong to another run or were lost. Keep the same Pictures with the save or start again with new Pictures",
+            }
+        }
+        return match p.run_id {
+            .Some(id) => id.clone(),
+            .None => {
+                let id: str = "pictures-run-${p.next_seq + 1u64}"
+                p.run_id = .Some(id.clone())
+                id
+            }
+        }
+    }
+    // Starting a fresh run (`saved == .None`)
+    if p.total_bytes > 0u64 {
+        fail PictureError {
+            message: "these pictures belong to another run or were lost. Keep the same Pictures with the save or start again with new Pictures",
+        }
+    }
+    match p.run_id {
+        .Some(id) => id.clone(),
+        .None => {
+            let id: str = "pictures-run-${p.next_seq + 1u64}"
+            p.run_id = .Some(id.clone())
+            id
+        }
+    }
+}
+
+/// Binds this `Pictures` store to a run, minting a fresh ID via `IdSource` when unbound.
+pub fn Pictures.begin_with_ids(mut p: Pictures, saved: Option<str>) -> str needs { IdSource } fails { PictureError } {
     let empty_ok: bool = saved == .Some("") && p.total_bytes == 0u64
     if !empty_ok && p.run_id != saved {
         fail PictureError {
@@ -113,7 +172,7 @@ pub fn Pictures.begin(mut p: Pictures, saved: Option<str>) -> str fails { Pictur
     match p.run_id {
         .Some(id) => id.clone(),
         .None => {
-            let id: str = "pictures-run-${p.next_seq + 1u64}"
+            let id: str = IdSource.next_id()
             p.run_id = .Some(id.clone())
             id
         }
@@ -270,7 +329,14 @@ priv fn store_picture(
         fail PictureError { message: "too many pictures for one run. Request fewer or smaller pictures" }
     }
     p.next_seq += 1u64
-    let id: str = "${PICTURE_MARK}${p.next_seq}"
+    let run_tag: str = p.run_id.clone() ?? ""
+    let hasher: std.crypto.Sha256 = std.crypto.Sha256.new()
+    hasher.update(run_tag)
+    hasher.update("|${p.next_seq}|${width}x${height}|${mime_type}|")
+    hasher.update(bytes.view_of())
+    let digest_hex: str = std.enc.hex_32(hasher.finish())
+    let short_digest: str = digest_hex[0u64..16u64].clone()
+    let id: str = "${PICTURE_MARK}${p.next_seq}-${short_digest}"
     let facts: Picture = Picture {
         picture: id.clone(),
         width: width,

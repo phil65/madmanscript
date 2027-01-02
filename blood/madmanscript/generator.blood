@@ -10,17 +10,27 @@ priv const CLOCK_REFUSED: str = "there is no clock here: the same input always g
 priv const GEN_LONGEST: u64 = 150_000u64
 priv const MAX_EXPORTS: u64 = 20u64
 
-priv const HOST_BEGIN_FN: str = "__mms_begin__"
 priv const HOST_ROLL_FN: str = "__mms_roll__"
 priv const HOST_HELP_FN: str = "__mms_help__"
 priv const HOST_DATA_VAR: str = "__mms_data__"
 priv const HOST_DICE_VAR: str = "__mms_dice__"
+
+/// Derives a per-source begin hook name that untrusted top-level code cannot predict or forge.
+priv fn begin_fn_name_for(source: str) -> str {
+    let h: str = hash_of("madmanscript:begin:${source}")
+    "__mms_begin_${h[0u64..16u64]}__"
+}
+
+priv fn make_phase_mutex() -> std.sync.Shared<std.sync.Mutex<bool>> {
+    std.sync.Shared.new_mutex<bool>(false)
+}
 
 /// Options for opening a `Generator`.
 pub struct GeneratorOptions {
     pub clock: bool
     pub timeout_ms: u64
     pub max_steps: Option<u64>
+    pub max_heap_bytes: Option<u64>
     pub most: u64
     pub trusted: bool
     pub host_fns: Vec<str>
@@ -36,6 +46,7 @@ pub fn GeneratorOptions.new(timeout_ms: u64, most: u64) -> GeneratorOptions {
         clock: false,
         timeout_ms: timeout_ms,
         max_steps: .None,
+        max_heap_bytes: .None,
         most: most,
         trusted: false,
         host_fns: [],
@@ -208,7 +219,7 @@ pub fn generator_extended(
                 column: .None,
             }
         }
-        if vec_contains_str(globals_of(stripped.text), "RegExp") {
+        if globals_of(stripped.text).contains("RegExp") {
             fail CodeError {
                 message: NO_REGEXP,
                 line: .None,
@@ -258,7 +269,7 @@ pub fn Generator.globals(g: Generator) -> Vec<str> {
 pub fn Generator.constants(g: Generator, names: Vec<str>) -> std.BTreeMap<str, std.json.Value> needs { Host } fails { CodeError } {
     let known: Vec<str> = []
     for i in 0..names.len() {
-        if vec_contains_str(g.exported_constants, names[i]) {
+        if g.exported_constants.contains(names[i]) {
             known.push(names[i].clone())
         }
     }
@@ -268,13 +279,14 @@ pub fn Generator.constants(g: Generator, names: Vec<str>) -> std.BTreeMap<str, s
         ("settings", json_null()),
         ("more", json_null()),
     ])
-    let code_opts: CodeOptions = build_generator_code_options(g, .None)
-    let input: CodeInput = build_generator_code_input(g, data_obj, [])
+    let begin_fn: str = begin_fn_name_for(g.stripped_source)
+    let code_opts: CodeOptions = build_generator_code_options(g, .None, begin_fn)
+    let input: CodeInput = build_generator_code_input(g, data_obj, [], begin_fn)
     let refused: std.BTreeMap<str, str> = build_refused_map(g.options)
     let during_set: Vec<str> = g.options.during.clone()
 
     let res: CodeResult = provide {
-        GenConstHost(refused, during_set),
+        GenConstHost(begin_fn, refused, during_set),
     } {
         run_code(g.stripped_source, code_opts, input)?
     }
@@ -308,13 +320,14 @@ pub fn Generator.make(
         ("settings", settings.settings.clone() ?? json_null()),
         ("more", settings.more.clone() ?? json_null()),
     ])
-    let code_opts: CodeOptions = build_generator_code_options(g, settings.timeout_ms)
-    let code_input: CodeInput = build_generator_code_input(g, data_obj, settings.during_fns)
+    let begin_fn: str = begin_fn_name_for(g.stripped_source)
+    let code_opts: CodeOptions = build_generator_code_options(g, settings.timeout_ms, begin_fn)
+    let code_input: CodeInput = build_generator_code_input(g, data_obj, settings.during_fns, begin_fn)
     let refused: std.BTreeMap<str, str> = build_refused_map(g.options)
     let dice: Dice = Dice.new(seed)
 
     let res: CodeResult = provide {
-        GenRunHost(dice, refused),
+        GenRunHost(begin_fn, dice, refused, g.options.during, settings.during_fns),
     } {
         run_code(g.stripped_source, code_opts, code_input)?
     }
@@ -344,12 +357,13 @@ pub fn Generator.make_with_rolls(
         ("settings", settings.settings.clone() ?? json_null()),
         ("more", settings.more.clone() ?? json_null()),
     ])
-    let code_opts: CodeOptions = build_generator_code_options(g, settings.timeout_ms)
-    let code_input: CodeInput = build_generator_code_input(g, data_obj, settings.during_fns)
+    let begin_fn: str = begin_fn_name_for(g.stripped_source)
+    let code_opts: CodeOptions = build_generator_code_options(g, settings.timeout_ms, begin_fn)
+    let code_input: CodeInput = build_generator_code_input(g, data_obj, settings.during_fns, begin_fn)
     let refused: std.BTreeMap<str, str> = build_refused_map(g.options)
 
     let res: CodeResult = provide {
-        GenCustomRollHost(rolls, default_roll, refused),
+        GenCustomRollHost(begin_fn, rolls, default_roll, refused, g.options.during, settings.during_fns),
     } {
         run_code(g.stripped_source, code_opts, code_input)?
     }
@@ -369,12 +383,12 @@ pub fn Generator.make_with_rolls(
 // Internal Host layers & JS prelude builders
 // ---------------------------------------------------------------------------
 
-priv layer GenConstHost(refused: std.BTreeMap<str, str>, during: Vec<str>): Host needs { Host } {
+priv layer GenConstHost(begin_fn: str, refused: std.BTreeMap<str, str>, during: Vec<str>): Host needs { Host } {
     fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome {
         if name == HOST_ROLL_FN {
             return HostOutcome.Value { value: json_f64(0.0) }
         }
-        if name == HOST_BEGIN_FN {
+        if name == begin_fn {
             return HostOutcome.Value { value: json_null() }
         }
         if name == HOST_HELP_FN {
@@ -386,16 +400,27 @@ priv layer GenConstHost(refused: std.BTreeMap<str, str>, during: Vec<str>): Host
         if refused.get_cloned(name) is .Some(why) {
             return HostOutcome.Fail { message: move why }
         }
-        if vec_contains_str(during, name) {
+        if during.contains(name) {
             return HostOutcome.Fail { message: "${name} is there only while \"export default function\" runs" }
         }
         Host.call(name, args)
     }
 }
 
-priv layer GenRunHost(dice: Dice, refused: std.BTreeMap<str, str>): Host needs { Host } {
+priv layer GenRunHost(
+    begin_fn: str,
+    dice: Dice,
+    refused: std.BTreeMap<str, str>,
+    during: Vec<str>,
+    active_during: Vec<str>,
+): Host needs { Host } {
+    let phase: std.sync.Shared<std.sync.Mutex<bool>> = make_phase_mutex()
+
     fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome {
-        if name == HOST_BEGIN_FN {
+        if name == begin_fn {
+            std.sync.Shared.with_mutex<bool, ()>(phase, { mut in_default =>
+                in_default = true
+            })
             return HostOutcome.Value { value: json_null() }
         }
         if name == HOST_ROLL_FN {
@@ -408,13 +433,34 @@ priv layer GenRunHost(dice: Dice, refused: std.BTreeMap<str, str>): Host needs {
         if refused.get_cloned(name) is .Some(why) {
             return HostOutcome.Fail { message: move why }
         }
+        if during.contains(name) {
+            let inside: bool = std.sync.Shared.with_mutex<bool, bool>(phase, { mut in_default => in_default })
+            if !inside {
+                return HostOutcome.Fail { message: "${name} is there only while \"export default function\" runs" }
+            }
+            if !active_during.contains(name) {
+                return HostOutcome.Fail { message: "${name} is not provided for this call" }
+            }
+        }
         Host.call(name, args)
     }
 }
 
-priv layer GenCustomRollHost(rolls: std.BTreeMap<str, f64>, default_roll: f64, refused: std.BTreeMap<str, str>): Host needs { Host } {
+priv layer GenCustomRollHost(
+    begin_fn: str,
+    rolls: std.BTreeMap<str, f64>,
+    default_roll: f64,
+    refused: std.BTreeMap<str, str>,
+    during: Vec<str>,
+    active_during: Vec<str>,
+): Host needs { Host } {
+    let phase: std.sync.Shared<std.sync.Mutex<bool>> = make_phase_mutex()
+
     fn call(name: str, args: Vec<std.json.Value>) -> HostOutcome {
-        if name == HOST_BEGIN_FN {
+        if name == begin_fn {
+            std.sync.Shared.with_mutex<bool, ()>(phase, { mut in_default =>
+                in_default = true
+            })
             return HostOutcome.Value { value: json_null() }
         }
         if name == HOST_ROLL_FN {
@@ -427,6 +473,15 @@ priv layer GenCustomRollHost(rolls: std.BTreeMap<str, f64>, default_roll: f64, r
         }
         if refused.get_cloned(name) is .Some(why) {
             return HostOutcome.Fail { message: move why }
+        }
+        if during.contains(name) {
+            let inside: bool = std.sync.Shared.with_mutex<bool, bool>(phase, { mut in_default => in_default })
+            if !inside {
+                return HostOutcome.Fail { message: "${name} is there only while \"export default function\" runs" }
+            }
+            if !active_during.contains(name) {
+                return HostOutcome.Fail { message: "${name} is not provided for this call" }
+            }
         }
         Host.call(name, args)
     }
@@ -452,17 +507,18 @@ priv fn dice_prelude_js() -> str {
     " const ${HOST_DICE_VAR} = (roll => ({ between: (name, from, to) => from + (to - from) * roll(name), whole: (name, from, to) => from + Math.floor(roll(name) * (to - from + 1)), pick: (name, list) => list[Math.floor(roll(name) * list.length)], chance: (name, share = 0.5) => roll(name) < share }))(${HOST_ROLL_FN});"
 }
 
-priv fn build_generator_code_options(g: Generator, timeout_override: Option<u64>) -> CodeOptions {
+priv fn build_generator_code_options(g: Generator, timeout_override: Option<u64>, begin_fn: str) -> CodeOptions {
     let before: str = if g.options.clock { "" } else { steady_prelude_js() }
     before.push(dice_prelude_js())
     before.push(g.extra_before)
 
     let const_pairs: str = std.text.join(g.exported_constants, ", ")
-    let after: str = "if (${HOST_DATA_VAR}.asked !== null) return ((all) => Object.fromEntries(${HOST_DATA_VAR}.asked.map((name) => [name, all[name]])))({ ${const_pairs} }); if (typeof ${g.main_name} !== 'function') throw new Error('what \"export default\" stands before is no function'); ${HOST_BEGIN_FN}(); return ${g.main_name}(${HOST_DATA_VAR}.input, ${HOST_DICE_VAR}, ${HOST_DATA_VAR}.settings, ${HOST_DATA_VAR}.more)"
+    let after: str = "if (${HOST_DATA_VAR}.asked !== null) return ((all) => Object.fromEntries(${HOST_DATA_VAR}.asked.map((name) => [name, all[name]])))({ ${const_pairs} }); if (typeof ${g.main_name} !== 'function') throw new Error('what \"export default\" stands before is no function'); ${begin_fn}(); return ${g.main_name}(${HOST_DATA_VAR}.input, ${HOST_DICE_VAR}, ${HOST_DATA_VAR}.settings, ${HOST_DATA_VAR}.more)"
 
     let opts: CodeOptions = CodeOptions.new(timeout_override ?? g.options.timeout_ms, g.options.most)
     opts.clock = g.options.clock
     opts.max_steps = g.options.max_steps
+    opts.max_heap_bytes = g.options.max_heap_bytes
     opts.foreign = !g.options.trusted
     opts.typescript = true
     opts.before = move before
@@ -470,23 +526,29 @@ priv fn build_generator_code_options(g: Generator, timeout_override: Option<u64>
     opts
 }
 
-priv fn build_generator_code_input(g: Generator, data_obj: std.json.Value, during_fns: Vec<str>) -> CodeInput {
-    let host_fns: Vec<str> = [HOST_BEGIN_FN, HOST_ROLL_FN, HOST_HELP_FN]
+priv fn build_generator_code_input(g: Generator, data_obj: std.json.Value, during_fns: Vec<str>, begin_fn: str) -> CodeInput {
+    let host_fns: Vec<str> = [begin_fn.clone(), HOST_ROLL_FN, HOST_HELP_FN]
     for i in 0..g.options.host_fns.len() {
-        host_fns.push(g.options.host_fns[i].clone())
-    }
-    for i in 0..g.extra_host_fns.len() {
-        host_fns.push(g.extra_host_fns[i].clone())
-    }
-    for i in 0..during_fns.len() {
-        if vec_contains_str(g.options.during, during_fns[i]) {
-            host_fns.push(during_fns[i].clone())
+        if !host_fns.contains(g.options.host_fns[i]) {
+            host_fns.push(g.options.host_fns[i].clone())
         }
     }
+    for i in 0..g.extra_host_fns.len() {
+        if !host_fns.contains(g.extra_host_fns[i]) {
+            host_fns.push(g.extra_host_fns[i].clone())
+        }
+    }
+    // Register all declared `during` names so premature top-level calls are intercepted by the phase guard.
+    for i in 0..g.options.during.len() {
+        if !host_fns.contains(g.options.during[i]) {
+            host_fns.push(g.options.during[i].clone())
+        }
+    }
+    let _ = during_fns
     let refused: std.BTreeMap<str, str> = build_refused_map(g.options)
     let rkeys: Vec<str> = refused.keys_cloned()
     for i in 0..rkeys.len() {
-        if !vec_contains_str(host_fns, rkeys[i]) {
+        if !host_fns.contains(rkeys[i]) {
             host_fns.push(rkeys[i].clone())
         }
     }

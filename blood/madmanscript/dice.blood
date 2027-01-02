@@ -23,9 +23,22 @@ pub fn Dice.between(d: Dice, name: str, from: f64, to: f64) -> f64 {
 }
 
 /// Returns a deterministic whole number in `[from, to]` (both ends included) for `name`.
+/// Handles the full `i64` range safely without signed subtraction or addition overflow.
 pub fn Dice.whole(d: Dice, name: str, from: i64, to: i64) -> i64 {
-    let span: f64 = (to - from + 1i64).to_f64()
-    from + std.f64.floor(chance(d.seed, name) * span).to_i64()
+    if to <= from {
+        return from
+    }
+    let diff: u64 = signed_diff_u64(from, to)
+    let span: f64 = diff.to_f64() + 1.0
+    let offset_f: f64 = std.f64.floor(chance(d.seed, name) * span)
+    let offset: u64 = if !std.f64.is_finite(offset_f) || offset_f <= 0.0 {
+        0u64
+    } else if offset_f >= diff.to_f64() {
+        diff
+    } else {
+        offset_f.to_u64()
+    }
+    add_signed_u64(from, offset)
 }
 
 /// Picks a deterministic element from `list` for `name`, or `.None` if `list` is empty.
@@ -55,6 +68,16 @@ pub fn chance_parts(parts: Vec<str>) -> f64 {
     let joined_text: str = std.text.join(parts, "|")
     let h: u32 = hash_chance_u32(joined_text)
     h.to_f64() / 4294967296.0
+}
+
+@overflow(wrap)
+priv fn signed_diff_u64(from: i64, to: i64) -> u64 {
+    to.to_u64() - from.to_u64()
+}
+
+@overflow(wrap)
+priv fn add_signed_u64(from: i64, offset: u64) -> i64 {
+    (from.to_u64() + offset).to_i64()
 }
 
 @overflow(wrap)

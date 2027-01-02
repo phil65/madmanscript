@@ -136,6 +136,26 @@ pub fn Field.to_schema_json(f: Field) -> std.json.Value {
     json_object(entries)
 }
 
+/// Serializes a `Field` to JSON preserving `optional: true` when set (used for replay fidelity).
+pub fn Field.to_full_json(f: Field) -> std.json.Value {
+    let base: std.json.Value = f.to_schema_json()
+    if !f.optional {
+        return base
+    }
+    let entries: Vec<(str, std.json.Value)> = json_object_entries(base)
+    entries.push(("optional", json_bool(true)))
+    json_object(entries)
+}
+
+/// Serializes `Fields` to JSON preserving `optional` flags on each field.
+pub fn Fields.to_json(fields: Fields) -> std.json.Value {
+    let props: Vec<(str, std.json.Value)> = []
+    for i in 0..fields.entries.len() {
+        props.push((fields.entries[i].0.clone(), fields.entries[i].1.to_full_json()))
+    }
+    json_object(props)
+}
+
 /// Converts `Fields` to an `AskSchema`.
 pub fn ask_schema_of(fields: Fields) -> AskSchema {
     let props: Vec<(str, std.json.Value)> = []
@@ -161,7 +181,7 @@ pub fn odd_key(schema: std.json.Value, known: Vec<str>) -> Option<str> {
     let keys: Vec<str> = json_object_keys(schema)
     for i in 0..keys.len() {
         let key: str = keys[i].clone()
-        if !vec_contains_str(known, key) {
+        if !known.contains(key) {
             let suggs: Vec<str> = closest(key, known, 1u64)
             let hint: str = if suggs.len() > 0u64 {
                 "did you mean \"${suggs[0u64]}\"?"
@@ -229,7 +249,7 @@ pub fn answer_for(fields: Fields, given: std.json.Value) -> AnswerResult {
     let given_keys: Vec<str> = json_object_keys(given)
     for i in 0..given_keys.len() {
         let k: str = given_keys[i].clone()
-        if !vec_contains_str(names, k) {
+        if !names.contains(k) {
             let available: str = if names.len() > 0u64 { joined(names) } else { "no field" }
             faults.push(AnswerFault {
                 field: .Some(k.clone()),
@@ -285,7 +305,7 @@ priv fn must_be_kind(kind: FieldKind, value: std.json.Value) -> Option<str> {
         FieldKind.StrArray { choices, .. } => {
             if json_str_list(value) is .Some(xs) {
                 let ok: bool = for i in 0..xs.len() {
-                    if !vec_contains_str(choices, xs[i]) {
+                    if !choices.contains(xs[i]) {
                         break false
                     }
                 } else {
@@ -296,7 +316,7 @@ priv fn must_be_kind(kind: FieldKind, value: std.json.Value) -> Option<str> {
             .Some("a list with any of ${quoted(choices)}")
         }
         FieldKind.StrEnum { choices, .. } => {
-            if value.as_str() is .Some(s) && vec_contains_str(choices, s) {
+            if value.as_str() is .Some(s) && choices.contains(s) {
                 return .None
             }
             .Some(quoted(choices))
@@ -350,7 +370,7 @@ priv fn parse_field(raw: std.json.Value) -> Result<Field, str> {
     let known_types: Vec<str> = ["string", "number", "integer", "boolean", "array"]
     let type_str: str = match json_get_opt(raw, "type") {
         .Some(tv) => match tv.as_str() {
-            .Some(s) if vec_contains_str(known_types, s) => s,
+            .Some(s) if known_types.contains(s) => s,
             _ => return .Err("type must be ${quoted(known_types)}, got ${got_value(tv)}"),
         },
         .None => return .Err("type must be ${quoted(known_types)}, got nothing"),
