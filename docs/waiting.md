@@ -1,6 +1,6 @@
 # Waiting, both ways
 
-**Status:** proposal (2027-01-02). Nothing built. It is what contexter needs before its scripts can use this package.
+**Status:** agreed by the owner (2027-01-02), being built. It is what contexter needs before its scripts can use this package.
 
 ## Today
 
@@ -24,7 +24,7 @@ psychoscript 0.22, a program with names of our kind, one run each on a busy mach
 - The names we put in the program have to be the same when it goes on. They are made by chance for each run now, so they are saved along.
 - A state only works with the same build of the interpreter. Otherwise it is refused when it is read.
 
-## Proposal: the host doesn't choose, the clock decides
+## The host doesn't choose, the clock decides
 
 ```ts
 const file = await openFile(text, { ...limits, clock: true })

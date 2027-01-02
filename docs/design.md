@@ -125,13 +125,11 @@ psychoscript, used by all their libraries. Graphs, A2UI and `packages/mcp-sandbo
 
 1. **The file format on one page**, with examples that agentpool-rs (Rust, its own reader) tests against, too. contexter's scripts adapt to
    it: today they have `@title` comments, `min`/`max` and `tools` as a parameter.
-2. **formmotion** uses the package since 2027-01-01 (about 500 lines of source less, no wrapper). **formhouse** is being switched
-   so that only madmanscript knows the interpreter. It keeps the list of texts it trusts and checks `axis` with `optionFields`.
-   Its agent programs get functions, `lazy` and `prepared`. A house program names its functions in `during` and gets them on `make`.
+2. **formmotion**, **formhouse** (0.41.0) and **formcloth** use the package since 2027-01-02, so that only madmanscript knows the interpreter.
 3. **contexter**: CAD scripts first, for they never wait and always give the same; then `.script.ts`. From there come reading `input`
    without running the file, and changing a default in the source. Its tools, credits, approvals, tasks and killable processes stay there.
 4. **Waiting, both ways**, for contexter's scripts: saving the interpreter's state where a program may use the clock, running again as
-   today where it may not. Proposal: [waiting.md](waiting.md).
+   today where it may not. Agreed: [waiting.md](waiting.md).
 5. psychoscript 0.23: nothing in it for us (run ids for namespaces and sessions; a saved run that misses a durable function fails and no
    longer hangs).
 6. Host-bound capabilities for secrets (`needs` / connections without exposing keys to programs): [docs/secrets.md](secrets.md).
