@@ -36,10 +36,10 @@ The owner's idea (2026-12-30): front ends of any kind that interact with the san
   turns any question into a form; the rest of the package doesn't know of it.
 - **Approvals and steps are one thing**: a tool call that waits for a yes. A step is a call of a tool, not a statement and
   not one of the host's `functions`, which answer at once.
-- **Replay instead of snapshots.** psychoscript can save a waiting run as bytes, but only the same build can go on with
-  them, and its time limit counts the waiting. Our programs are repeatable anyway, so a run is given up when its time is
-  over and runs again with the answers it had. That needs nothing of the interpreter, and what is saved can be read. The
-  price: what it computed is computed again.
+- **Replay by default.** psychoscript can save a waiting run as bytes, but only the same build can go on with
+  them, and its time limit counts the waiting. Programs without a clock are repeatable, so a run is given up when its time is
+  over and runs again with the answers it had. That needs nothing of the interpreter, and what is saved can be read.
+  What it computed is computed again. With a clock, [the interpreter state is saved](waiting.md).
 - Answers are told in the order they came, each after the program had a turn. With several branches at once that is as good
   as the same order; when a program still goes another way, the changed input of a call gives it away.
 - **Without anybody in front** the host decides: it declines a question, or answers `{}` for the defaults.
@@ -128,8 +128,8 @@ psychoscript, used by all their libraries. Graphs, A2UI and `packages/mcp-sandbo
 2. **formmotion**, **formhouse** (0.41.0) and **formcloth** use the package since 2027-01-02, so that only madmanscript knows the interpreter.
 3. **contexter**: CAD scripts first, for they never wait and always give the same; then `.script.ts`. From there come reading `input`
    without running the file, and changing a default in the source. Its tools, credits, approvals, tasks and killable processes stay there.
-4. **Waiting, both ways**, for contexter's scripts: saving the interpreter's state where a program may use the clock, running again as
-   today where it may not. Agreed: [waiting.md](waiting.md).
+4. **[Waiting, both ways](waiting.md)** is built for contexter's scripts. A program with a clock saves the interpreter's
+   state. Programs without one run again as before.
 5. psychoscript 0.23: nothing in it for us (run ids for namespaces and sessions; a saved run that misses a durable function fails and no
    longer hangs).
 6. Host-bound capabilities for secrets (`needs` / connections without exposing keys to programs): [docs/secrets.md](secrets.md).

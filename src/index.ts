@@ -10,9 +10,7 @@ export {
 } from './file.js'
 export { type Generator, type GeneratorOptions, generatorOf, type Help, NO_FUNCTION } from './generator.js'
 export {
-  type Code,
   CodeError,
-  codeOf,
   type CodeOptions,
   fail,
   type Functions,
@@ -27,6 +25,8 @@ export {
   type Signal,
 } from './code.js'
 export {
+  type Code,
+  codeOf,
   type Open,
   type Run as FileRun,
   type RunEvent,

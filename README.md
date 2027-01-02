@@ -51,7 +51,7 @@ const run = file.start(null, {
 await run.result // { city: 'Kiel', mood: 'lazy', sky: 'sun', ideas: 3 }
 ```
 
-Try it in a terminal, in a clone of this repository; `--step` asks before every tool call:
+Try it in a terminal, in a clone of this repository. `--step` asks before every tool call. Add `--clock` for a file that needs the clock.
 
 ```bash
 bun install
@@ -85,7 +85,7 @@ What is there inside:
 | `show(data, { view }?)` | shows something and goes on; `.update(data)` changes it | `start` |
 | `tools.name(input)` | calls a tool of the host and waits | `start` |
 
-No imports, network, files, clock or `Math.random`.
+No imports, network or files. By default there is no clock or `Math.random` either.
 
 ## Opening a file
 
@@ -96,6 +96,7 @@ const file = await openFile(text, options)
 | Option | |
 | --- | --- |
 | `timeout` | milliseconds of computing for one run |
+| `clock?: true` | allow `Date`, `Math.random`, `crypto`, `AbortSignal` and `AbortController`. Changes [how a run waits](#waiting-saving-going-on) |
 | `most` | bytes of what comes back, and of each thing that is shown, asked or handed to a tool |
 | `functions?` | [functions of the host](#functions-of-the-host), also while reading the constants |
 | `during?` | names for one `make` only. Give their meanings as `functions` in that call |
@@ -157,7 +158,7 @@ take too long, including any made from strings. The file must have no need of th
 `localeCompare`, even through a name it puts together itself.
 
 The fast start changes a copy of `Math`, leaving the built-ins for the next run. The same rounding and dice apply.
-Files with host `functions` or `during` use the ordinary start, as do files with names that could get in the way of
+Files with `clock`, host `functions` or `during` use the ordinary start, as do files with names that could get in the way of
 the copy or that use `localeCompare` directly.
 
 ### Your own fields of an option
@@ -190,7 +191,7 @@ For files that only make something: a chair, a pattern, a drawing.
 await file.make({ width: 800 }, { set: { count: 5 }, seed: 'monday' })
 ```
 
-**The same input, options and seed give the same data**, in a browser as on a server. Takes `set`, `seed` (or `roll`, your
+**Without a clock, the same input, options and seed give the same data**, in a browser as on a server. Takes `set`, `seed` (or `roll`, your
 own number for each name), `timeout`, `signal`, `functions` for `during`, `log`, and `more` and `help` for hosts with helpers.
 
 `log` gets the lines the program wrote with `console`, all at once when it is done: `{ log: (lines) => … }`, also for `start`. Of a
@@ -198,6 +199,10 @@ program that fails the `CodeError` has them as `logs`.
 
 When the file declares `input` or `gives`, both are checked, and `input` gets its defaults. What doesn't fit is a `CodeError` such as
 `its input: plot.width must be a number from 6, got 4`, with the line of the declaration. The same goes for `start`.
+
+With `clock: true`, the interpreter supplies the clock and chance. It also supplies `Math` without rounding and
+`String.prototype.localeCompare` as it is. The dice still go by the seed. The regular expression guard stays on.
+`together` always gives back `undefined`, so call `make` for each input.
 
 **Many small ones.** A start takes a millisecond or more, often longer than a small program itself. `file.together([{ input, seed }, …],
 { set })` makes a list in one start, each as `make` would, or gives back `undefined` when it can't: one fails, all need more than the
@@ -207,14 +212,15 @@ built-in things. (A file that hides such a name, as in `Object['is' + 'Frozen']`
 ## Talking: `start`
 
 ```ts
-const run = file.start(input, { set, seed, timeout, tools, confirm, on, saved })
+const run = file.start(input, { set, seed, timeout, tools, confirm, on, log, saved })
 ```
 
 | Option | |
 | --- | --- |
-| `tools` | functions with one input, sync or async, also in groups: `{ github: { list_issues: async (input) => … } }` |
+| `tools` | sync or async functions `(input, { id, signal }) => …`, also in groups. A function may take just the input, as in `{ github: { list_issues: async (input) => … } }` |
 | `confirm` | `(name, input) => boolean`: which calls wait for a yes. `() => true` is going step by step |
 | `on` | gets every event |
+| `log` | gets all the console lines once on success, if there are any. A failure carries them in `CodeError.logs` |
 | `saved` | goes on with a saved run |
 
 | On the run | |
@@ -223,7 +229,7 @@ const run = file.start(input, { set, seed, timeout, tools, confirm, on, saved })
 | `run.answer(id, value?)` | answers a question, or lets a waiting call go on. Gives back what is wrong; then it stays open |
 | `run.decline(id)` | no answer: `ask` gives `null`, a call fails with "… was declined" |
 | `run.turn()` | for hosts that take turns: resolves with all open questions once the program only waits, with `[]` when it is over |
-| `run.save()` | all it was told so far, as plain JSON |
+| `run.save()` | a `Promise<SavedRun>` of plain JSON. The run stays live |
 | `run.stop()` | ends it |
 
 ### Events
@@ -260,15 +266,43 @@ The host checks the answer, not the program: `run.answer` gives back a list such
 
 ### Waiting, saving, going on
 
-A program is the same for the same answers, so **a run is nothing but the answers it got**:
+Waiting for an answer or a tool has no time limit. To put the run away, save it while it waits and then stop it.
+Keep the same text, input, settings, seed, host functions and clock setting for the next start. If the clock setting
+differs, `start` tells you how the run was saved and which setting to use.
 
-- **Waiting costs nothing and has no limit.** When the time is over while something is open, the program is given up. With
-  the next answer it runs again from the start, with all it was told before. No tool is called twice and no event told
-  twice. So `timeout` is only about computing.
-- **`run.save()` is small, readable JSON** (names, inputs and answers) and goes on in another process or on another day:
-  `file.start(input, { …, saved })`, with the same file, input, options and seed. All events are told again, so that a
-  new page can draw everything. If the file is another one by now, the run says so.
-- A tool that was still under way when a run was saved is called again.
+```ts
+const run = file.start(input, { tools, on })
+const open = await run.turn()
+if (open.length) {
+  const saved = await run.save()
+  run.stop()
+  // Later, possibly in another process
+  const next = file.start(input, { tools, on, saved })
+  const waiting = await next.turn()
+}
+```
+
+- **Without a clock**, the saved run holds the answers in order. The program runs again with them, including after an update.
+  Runs saved by 0.4 still work. A fresh start tells all the events again for a new page. In the live run, if the time runs
+  out while waiting, it runs again on the next answer without repeating any events or completed tool calls.
+- **With a clock**, the saved run holds the interpreter's state. It continues where it left off. Only open questions and
+  calls are announced again, with the same ids. The host should keep what was shown if it wants to show it again.
+  The interpreter build must match. Save before the run ends. If an ordinary host function blocks a save, the run
+  retries until the function finishes or the interpreter's time runs out.
+- **In both cases**, a fresh start calls unfinished tools again. The second argument gives each tool its event `id`
+  (unique within the run) and a `Signal`. Its `aborted` becomes true on stop, failure or completion. Saving alone
+  leaves the signal and work in progress alone. For effects, use the run's identity and the id to recognize a repeated call.
+
+New saves keep the original tool names and groups. The host can add, reorder or remove tools while a run waits.
+The program sees its original list and calls the current implementations. Calling a missing tool throws an error the
+program can catch. For a 0.4 save, supply the original tools because those saves hold only the answers.
+
+With a clock, a stretch that has had an open question or tool call gets a fresh `timeout` at about 80% of its time.
+If anything is still open, the whole program pauses until the next answer or stop. A stretch with no such call runs
+up to the interpreter's limit. See [Waiting, both ways](docs/waiting.md).
+
+**Only accept a saved run the host can vouch for.** Anyone who can change it controls what the program does. Keep it
+private or protect it against changes, and decide who can use it and how often. The host sets any size limit on this JSON.
 
 ## MCP
 
@@ -284,7 +318,7 @@ servers. There is no MCP in the core, but the shapes are the same:
 Messages are written for whoever wrote the file, mostly an agent: what is wrong, and what to write instead.
 
 - **`CodeError`**: the file can't be read or its program failed. `line` is the line in the file as written; `kind` is
-  `read` (it never ran), `run`, or `endless` (it took too long).
+  `read` (it never ran), `run`, `endless` (it took too long), or `outdated` (a run saved with a clock, and the interpreter, this package or the host's options changed since: start again without `saved`).
 - **`OptionsError`**, a `CodeError`: the options are declared wrong, or `set` doesn't fit. `faults` has all of them.
 - **`fail(message)`**: throw it in a function of the host for an error the program can catch and that reads as written.
 
@@ -301,6 +335,24 @@ Messages are written for whoever wrote the file, mostly an agent: what is wrong,
 ```ts
 const run = codeOf('return house.rooms.map((room) => twice(room))', { timeout: 1000, most: 10_000 })
 await run({ functions: { twice: (n) => n * 2 }, data: { house: { rooms: [1, 2] } } }) // { value: [2, 4], logs: [] }
+```
+
+The plain call above always has the interpreter's clock. `codeOf` takes `timeout`, `most`, optional `typescript` to allow
+types, `foreign` to guard regular expressions, and `before` (one line) and `after` for code around the text. A plain call
+takes `{ functions?, data? }` and optionally `{ timeout?, signal? }`. A cut result has `cut: true`. `run.lineIn(stack)`
+finds the first line of the program in a stack.
+
+For a bare program that talks, use `codeOf(text, options).start({ tools, on, confirm, saved, functions, data, log })`.
+All fields are optional. This gives the same `FileRun` and accepts the same `log` callback as `file.start`. Its `result` is the value the program
+returns. Here the regular expression guard is always on and the same rules as for files apply, including replay by
+default. Set `clock: true` in `codeOf` to allow the clock in `start`.
+
+```ts
+const code = codeOf("const t = Date.now(); await ask('Ready?'); return Date.now() - t", { ...limits, clock: true })
+const live = code.start()
+const [question] = await live.turn()
+if (question) live.answer(question.id)
+await live.result
 ```
 
 ### In single steps: `generatorOf`
@@ -323,7 +375,7 @@ if (!((clip as { seconds: number }).seconds > 0))
 await file.make(0.5, (name) => chance('monday', name)) // the input, and a number from 0 to 1 for each name that is rolled
 ```
 
-`generatorOf` takes `timeout`, `most`, `trusted`, `functions`, `during`, `helpers`, `yielding` and `refuse` as for `openFile`.
+`generatorOf` takes `timeout`, `most`, `clock`, `trusted`, `functions`, `during`, `helpers`, `yielding` and `refuse` as for `openFile`.
 The third argument of `make` takes `settings` (what the function gets as `set`), `more` (its fourth argument), `functions`
 for `during`, `help(helper, name, fields, line)`, `log`, `timeout` and `signal`. `file.together` and `file.globals()` are there,
 too. Options that a file declares go through `optionsIn` and `valuesOf`.

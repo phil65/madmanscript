@@ -2,7 +2,11 @@
 import { type Field, openFile, type RunEvent } from '../src/index.js'
 
 const [path = 'examples/trip.ask.ts', ...flags] = Bun.argv.slice(2)
-const file = await openFile(await Bun.file(path).text(), { timeout: 2000, most: 100_000 })
+const file = await openFile(await Bun.file(path).text(), {
+  timeout: 2000,
+  most: 100_000,
+  ...(flags.includes('--clock') && { clock: true }),
+})
 
 /** What is typed as the value a field wants; `run.answer` says when it doesn't fit. */
 function read(name: string, field: Field): unknown {
@@ -37,7 +41,7 @@ const run = file.start(null, {
     if (event.type === 'show') console.log(event.data)
     else if (event.type === 'ask') onAsk(event)
     else if (event.type === 'call' && event.waits) {
-      const yes = confirm(`→ ${event.name}(${JSON.stringify(event.input)}) in line ${event.line}?`)
+      const yes = confirm(`→ #${event.id} ${event.name}(${JSON.stringify(event.input)}) in line ${event.line}?`)
       if (yes) run.answer(event.id)
       else run.decline(event.id)
     }

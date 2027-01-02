@@ -2,11 +2,24 @@
  * A program that talks while it runs: it shows something, asks something, calls tools that take their time. Whoever is in
  * front of it gets plain events and answers by their `id`: a page, a terminal, an MCP client, an agent.
  *
- * A file gives the same for the same (`generator.ts`), so what a run is, are the answers it got. Two things follow. Nobody
- * has to hurry: when the time for computing is over while something is open, the program is given up and runs again with
- * the answers it had, as soon as there is a new one. And `save()` is plain data, for which no interpreter has to be the same.
+ * Repeatable programs run again with the answers they had. With a clock, only the interpreter's saved state will do.
  */
-import { CodeError, fail, type Functions, later, randomName } from './code.js'
+import {
+  broken,
+  Clock,
+  CodeError,
+  type CodeOptions,
+  compiled,
+  fail,
+  type Functions,
+  type Given,
+  later,
+  randomName,
+  type Run as Result,
+  type RunOptions,
+  type SavedClock,
+  type Signal,
+} from './code.js'
 import {
   type Answer,
   answerFor,
@@ -16,10 +29,11 @@ import {
   type Fields,
   wrongFields,
 } from './fields.js'
-import { extended, type GeneratorOptions } from './generator.js'
+import { bare, extended, type GeneratorOptions, type Talk } from './generator.js'
+import { isRecord } from './words.js'
 
 /** What takes its time or has an effect: called with one input, as MCP tools are. Both are plain data. */
-export type Tool = (input: never) => unknown
+export type Tool = (input: never, call: { id: string; signal: Signal }) => unknown
 /** By name, also in groups: `tools.github.list_issues(…)`. */
 export interface Tools {
   readonly [name: string]: Tool | Tools
@@ -40,11 +54,14 @@ export type RunEvent =
 
 type Outcome = { value: unknown } | { error: string } | { declined: true }
 
-/** All that a run was told so far, in this order: plain data. */
-export interface SavedRun {
-  version: 0
-  calls: ({ id: string; name: string; input: unknown } & Outcome)[]
+type Reply = { id: string; name: string; input: unknown } & Outcome
+interface ToolNames {
+  readonly [name: string]: true | ToolNames
 }
+/** Plain JSON for start. Keep the whole value, and only accept one the host can vouch for. */
+export type SavedRun =
+  | { version: 0; calls: Reply[]; tools?: ToolNames }
+  | ({ version: 1; calls: Reply[]; tools: ToolNames } & SavedClock)
 
 export interface StartOptions {
   /** What the program can call as `tools.name(input)`. */
@@ -52,7 +69,9 @@ export interface StartOptions {
   /** Which calls wait until somebody says yes: all of them is going step by step. */
   confirm?: (name: string, input: unknown) => boolean
   on?: (event: RunEvent) => void
-  /** Go on with this one. It needs the same file, input, options and seed, and tells everything again, for a new page. */
+  /** The lines written with console, once on success if there are any. */
+  log?: (lines: readonly string[]) => void
+  /** Go on with this one. It needs the same file, input, options and seed. */
   saved?: SavedRun
 }
 
@@ -71,7 +90,7 @@ export interface Run {
   answer(id: string, value?: unknown): AnswerFault[]
   /** No answer: `ask` gives null, a call fails. */
   decline(id: string): void
-  save(): SavedRun
+  save(): Promise<SavedRun>
   stop(): void
 }
 
@@ -98,12 +117,21 @@ const SHOW_LIKE = "show('text') or show({ … }, { view: [ … ] })"
 
 /** Async with an await of their own: only then an error has the line of the call. */
 const wrapped = (name: string) => `async (input) => await __call(${JSON.stringify(name)}, input, new Error("").stack)`
-/** As code, with a call for each; and each by its whole name, in which a name of the host's may have dots, too. */
-function written(tools: Tools, all: Map<string, Tool>, path = ''): string {
-  const fields = Object.entries(tools).map(([name, one]) => {
+/** Keep the same names, grouping and order, including dots inside a name. */
+const namesOf = (tools: Tools): ToolNames =>
+  Object.fromEntries(
+    Object.entries(tools).map(([name, one]) => [name, typeof one === 'function' ? true : namesOf(one)]),
+  )
+
+/** The original names make the code. The current host supplies their meanings. */
+function written(names: ToolNames, tools: Tools, all: Map<string, Tool>, path = ''): string {
+  if (!isRecord(names)) throw broken()
+  const fields = Object.entries(names).map(([name, group]) => {
     const own = path + name
-    if (typeof one !== 'function') return `${JSON.stringify(name)}: ${written(one, all, `${own}.`)}`
-    all.set(own, one)
+    const one = Object.hasOwn(tools, name) ? tools[name] : undefined
+    if (group !== true)
+      return `${JSON.stringify(name)}: ${written(group, typeof one === 'object' ? one : {}, all, `${own}.`)}`
+    if (typeof one === 'function') all.set(own, one)
     return `${JSON.stringify(name)}: ${wrapped(own)}`
   })
   return `{ ${fields.join(', ')} }`
@@ -113,27 +141,66 @@ const TALK = `const ask = async (message, fields, more) => await __call("${ASK}"
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
+/** Code that was read once. A plain call keeps the interpreter's own clock, as before. */
+export interface Code {
+  (given: Given, options?: RunOptions): Promise<Result>
+  /** A bare program that can ask, show and call tools. */
+  start(options?: StartOptions & Given): Run
+  /** Which line of it an Error().stack of the run comes from. */
+  lineIn(stack: string): number | undefined
+}
+
+export function codeOf(text: string, options: CodeOptions): Code {
+  const code = compiled(text, options)
+  return Object.assign(code, {
+    start: (given: StartOptions & Given = {}) => talking(options, given, (talk) => bare(text, options, given, talk)),
+  })
+}
+
 export interface Started {
   input: unknown
   roll: (name: string) => number
   settings: Readonly<Record<string, unknown>>
   /** Milliseconds of computing. */
   timeout?: number
-  log?: (lines: readonly string[]) => void
 }
 
 /** Throws a `CodeError` when the file can't be read. */
 export function startRun(
   text: string,
   options: GeneratorOptions,
-  { input, roll, settings, timeout, log }: Started,
-  { tools = {}, confirm = () => false, on, saved }: StartOptions,
+  { input, roll, settings, timeout }: Started,
+  more: StartOptions,
 ): Run {
+  return talking(options, more, (talk) => {
+    const generator = extended(text, options, talk)
+    return {
+      lineIn: generator.lineIn,
+      run: (functions, limits) =>
+        generator.make(input, roll, { settings, functions, ...limits, log: more.log, timeout }),
+    }
+  })
+}
+
+function talking(
+  options: CodeOptions,
+  { tools = {}, confirm = () => false, on, saved }: StartOptions,
+  prepare: (talk: Talk) => {
+    lineIn(stack: unknown): number | undefined
+    run(functions: Functions, limits: RunOptions): Promise<unknown>
+  },
+): Run {
+  if (saved !== undefined && saved?.version !== 0 && saved?.version !== 1) throw broken()
+  if (saved?.version === 0 && options.clock)
+    throw new CodeError('this run was saved without a clock: omit clock to go on', undefined, 'run')
+  if (saved?.version === 1 && !options.clock)
+    throw new CodeError('this run was saved with a clock: set clock: true to go on', undefined, 'run')
+  const clock = options.clock ? new Clock(saved?.version === 1 ? saved : undefined) : undefined
   const byName = new Map<string, Tool>()
-  const talk = `talk_${randomName()}`
-  const before = ` const { ask, show, tools } = (({ call: __call, show: __show }) => { ${TALK} return { ask, show, tools: ${written(tools, byName)} } })(${talk});`
-  const generator = extended(text, options, { name: talk, before })
-  const { lineIn } = generator
+  const names = saved?.tools ?? namesOf(tools)
+  const talk = `talk_${clock?.data.secret ?? randomName()}`
+  const before = ` const { ask, show, tools } = (({ call: __call, show: __show }) => { ${TALK} return { ask, show, tools: ${written(names, tools, byName)} } })(${talk});`
+  const { lineIn, run } = prepare({ name: talk, before, clock })
   const stopped = new AbortController()
   const calls = new Map<string, Call>()
   const done: Call[] = []
@@ -158,6 +225,7 @@ export function startRun(
     delete call.open
     done.push(call)
     tell(`done ${call.id}`, { type: 'done', id: call.id, ...outcome })
+    clock?.finish(call.id)
     call.settle(outcome)
   }
   const callOf = (id: string, name: string, given: unknown): Call => {
@@ -168,27 +236,40 @@ export function startRun(
   }
   const work = async (call: Call) => {
     try {
-      const value = await byName.get(call.name)!(call.input as never)
+      const tool = byName.get(call.name)
+      if (!tool)
+        throw new Error(`tools.${call.name} is no longer available: ask the host to restore it or use another tool`)
+      const value = await tool(call.input as never, { id: call.id, signal: stopped.signal })
       finish(call, { value: plain(value, `what ${call.name} gives back`) })
     } catch (error) {
       finish(call, { error: error instanceof Error ? error.message : String(error) })
     }
   }
 
-  for (const { id, name, input: given, ...outcome } of saved?.calls ?? []) {
+  const history = saved === undefined ? [] : saved.calls
+  if (!Array.isArray(history)) throw broken()
+  for (const entry of history) {
+    if (
+      !entry ||
+      typeof entry.id !== 'string' ||
+      typeof entry.name !== 'string' ||
+      !('input' in entry) ||
+      !(
+        'value' in entry ||
+        ('error' in entry && typeof entry.error === 'string') ||
+        ('declined' in entry && entry.declined === true)
+      )
+    )
+      throw broken()
+    const { id, name, input: given, ...outcome } = entry
     const call = callOf(id, name, given)
     call.outcome = outcome
     call.settle(outcome)
     done.push(call)
   }
 
-  /** What the program can call in one go from its beginning; `waited`: some of that time was not its own. */
-  function once() {
-    const state = { waited: false }
-    let count = 0
-    let shown = 0
+  function answers(order: string[], state: { waited: boolean }) {
     // What was told before is told in the same order, each when the program has had time to act on the one before.
-    const order = done.map(({ id }) => id)
     const asked = new Map<string, () => void>()
     const caughtUp = Promise.withResolvers<void>()
     let busy = false
@@ -197,14 +278,15 @@ export function startRun(
       busy = true
       while (order.length && asked.has(order[0]!)) {
         asked.get(order.shift()!)!()
-        await tick()
+        if (clock) await Promise.resolve()
+        else await tick()
       }
       busy = false
       if (!order.length) caughtUp.resolve()
     }
     void goOn()
 
-    const answered = async (call: Call): Promise<unknown> => {
+    return async (call: Call): Promise<unknown> => {
       if (order.includes(call.id)) {
         await new Promise<void>((resolve) => {
           asked.set(call.id, resolve)
@@ -221,44 +303,71 @@ export function startRun(
       if (call.name === ASK) return null
       throw fail(`${call.name} was declined`)
     }
+  }
 
-    const call = later(async (name: string, given: unknown, stack: unknown) => {
-      const id = String(++count)
-      if (count > MOST) throw fail(`more than ${MOST} questions and calls`)
-      const line = lineIn(stack)
-      const from = line !== undefined && { line }
-      if (name === ASK) checkQuestion(given)
-      const own = plain(given, `what ${name} is given`)
-      const known = calls.get(id)
-      if (known && (known.name !== name || !same(known.input, own)))
-        throw fail(`the program goes another way than before: call ${id} was ${known.name}, with another input or file`)
-      const one = known ?? callOf(id, name, own)
-      if (name === ASK) {
-        const { message, fields = {}, view } = own as { message: string; fields?: Fields; view?: View }
-        one.fields = fields
-        const question = { message, fields, schema: askSchemaOf(fields), ...(view && { view }) }
-        const event: Open = { type: 'ask', id, ...question, ...from }
-        if (!one.outcome) one.open = event
-        tell(`call ${id}`, event)
-      } else {
-        const waits = !one.outcome && !known && confirm(name, own)
-        const event: Open = { type: 'call', id, name, input: own, ...(waits && { waits }), ...from }
-        if (waits) one.open = event
-        tell(`call ${id}`, event)
-        if (waits)
-          one.go = () => {
-            delete one.go
-            delete one.open
-            void work(one)
-          }
-        else if (!known) void work(one)
+  /** What the program can call in one go from its beginning; `waited`: some of that time was not its own. */
+  function once() {
+    const state = { waited: false }
+    const position = clock?.data ?? { count: 0, shown: 0 }
+    let answered = answers(
+      done.map(({ id }) => id),
+      state,
+    )
+    // The host may have answered several calls while suspended. Only those still awaited by the VM need ordering.
+    if (clock)
+      clock.onResume = (pending) => {
+        const ids = done.filter(({ id }) => pending.includes(id)).map(({ id }) => id)
+        answered = answers(ids, state)
       }
-      if (one.outcome) tell(`done ${id}`, { type: 'done', id, ...one.outcome })
-      return answered(one)
+
+    const next = () => {
+      if (++position.count > MOST) throw fail(`more than ${MOST} questions and calls`)
+      return String(position.count)
+    }
+    const call = later({
+      inFlight: clock?.inFlight,
+      next,
+      call: async (id, name: string, given: unknown, stack: unknown) => {
+        const line = lineIn(stack)
+        const from = line !== undefined && { line }
+        if (name === ASK) checkQuestion(given)
+        const own = plain(given, `what ${name} is given`)
+        const known = calls.get(id)
+        if (clock && known) return answered(known)
+        if (known && (known.name !== name || !same(known.input, own)))
+          throw fail(
+            `the program goes another way than before: call ${id} was ${known.name}, with another input or file`,
+          )
+        const one = known ?? callOf(id, name, own)
+        clock?.open(id)
+        if (name === ASK) {
+          const { message, fields = {}, view } = own as { message: string; fields?: Fields; view?: View }
+          one.fields = fields
+          const question = { message, fields, schema: askSchemaOf(fields), ...(view && { view }) }
+          const event: Open = { type: 'ask', id, ...question, ...from }
+          if (!one.outcome) one.open = event
+          tell(`call ${id}`, event)
+        } else {
+          const waits = !one.outcome && !known && byName.has(name) && confirm(name, own)
+          const event: Open = { type: 'call', id, name, input: own, ...(waits && { waits }), ...from }
+          if (waits) one.open = event
+          tell(`call ${id}`, event)
+          if (waits)
+            one.go = () => {
+              delete one.go
+              delete one.open
+              void work(one)
+            }
+          else if (!known) void work(one)
+        }
+        if (one.outcome) tell(`done ${id}`, { type: 'done', id, ...one.outcome })
+        return answered(one)
+      },
     })
 
     const show = (old: string | undefined, data: unknown, view: unknown, stack: unknown): string => {
-      if (++shown > MOST) throw fail(`shows more than ${MOST} things`)
+      const shown = ++position.shown
+      if (shown > MOST) throw fail(`shows more than ${MOST} things`)
       if (data === undefined) throw fail(`nothing to show: ${SHOW_LIKE}`)
       checkView(view)
       const line = lineIn(stack)
@@ -277,15 +386,10 @@ export function startRun(
       signal.throwIfAborted()
       const { state, functions } = once()
       try {
-        return await generator.make(input, roll, {
-          settings,
-          functions,
-          signal,
-          ...(log && { log }),
-          ...(timeout && { timeout }),
-        })
+        return await run(functions, { signal })
       } catch (error) {
         signal.throwIfAborted()
+        if (clock) throw error
         const open = [...calls.values()].filter(({ outcome }) => !outcome)
         // It had its full time for itself: then there is no end to it.
         const late = error instanceof CodeError && error.kind === 'endless' && (state.waited || open.length > 0)
@@ -298,6 +402,7 @@ export function startRun(
   let over = false
   const result = drive().finally(() => {
     over = true
+    stopped.abort()
   })
   // Who only listens to events hears of it there; who awaits the result still gets it.
   result.catch(() => undefined)
@@ -338,10 +443,14 @@ export function startRun(
       const call = openCall(id)
       if (call.fields || call.go) finish(call, { declined: true })
     },
-    save: () => ({
-      version: 0,
-      calls: done.map(({ id, name, input: given, outcome }) => ({ id, name, input: given, ...outcome! })),
-    }),
+    save: async () => {
+      const reply = ({ id, name, input, outcome }: Call): Reply => ({ id, name, input, ...outcome! })
+      if (!clock) return { version: 0, tools: names, calls: done.map(reply) }
+      const { saved, pending } = await clock.save()
+      // Only answers the host already gave but the suspended interpreter still waits for.
+      const sent = done.filter(({ id }) => pending.includes(id)).map(reply)
+      return { version: 1, ...saved, tools: names, calls: sent }
+    },
     stop: () => stopped.abort(new Error('stopped')),
   }
 }

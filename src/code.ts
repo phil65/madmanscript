@@ -4,7 +4,7 @@
  * This is the only file that knows the interpreter (psychoscript), and nothing of it is in the types: another one can take
  * its place without anybody who uses this package having to change.
  */
-import { Host, Runtime } from 'psychoscript'
+import { fromBytes, Host, Runtime, type Snapshot, SnapshotError, toBytes } from 'psychoscript'
 import { guard, slowLiteral, tooSlow } from './regexes.js'
 
 /** An error the code can catch, and else whoever wrote it reads. */
@@ -13,9 +13,13 @@ export const fail = (message: string): Error => Host.fail('Refused', message)
 const LATER = Symbol('later')
 /** Answers when it can: the program gets a promise at once. */
 export interface Later {
-  readonly [LATER]: (...given: never[]) => Promise<unknown>
+  readonly [LATER]: {
+    inFlight?: Set<string>
+    next: () => string
+    call: (id: string, ...given: never[]) => Promise<unknown>
+  }
 }
-export const later = (call: (...given: never[]) => Promise<unknown>): Later => ({ [LATER]: call })
+export const later = (method: Later[typeof LATER]): Later => ({ [LATER]: method })
 
 const LAZY = Symbol('lazy')
 /** A field that is worked out when a program reads it, and not before. */
@@ -77,7 +81,32 @@ const globalsFor = (functions: Functions, check?: (name: string) => void): Runti
       const before = check && (() => check(name))
       if (typeof one === 'function') return [name, Host.fn(called(name, one, before))]
       if (typeof one !== 'object' || one === null) return [name, one]
-      if (LATER in one) return [name, Host.fn(called(name, one[LATER], before), { type: 'async' })]
+      if (LATER in one) {
+        const { next, call, inFlight } = one[LATER]
+        // The interpreter keeps the id with the call. Only wait runs again on resume.
+        return [
+          name,
+          Host.durableFn({
+            start: () => {
+              before?.()
+              return next()
+            },
+            wait: (id, { args, suspending }) => {
+              const reply = call(id, ...(args as never[]))
+              if (inFlight) {
+                // Once suspension begins, even a reply that beats the abort still belongs to the next stretch.
+                inFlight.add(id)
+                const delivered = () => {
+                  if (!suspending()) inFlight.delete(id)
+                }
+                void reply.then(delivered, delivered)
+              }
+              return reply
+            },
+            cancel: () => {},
+          }),
+        ]
+      }
       if (LAZY in one) {
         const read = () => {
           before?.()
@@ -108,7 +137,7 @@ export class CodeError extends Error {
     /** Of the text as it was written. */
     readonly line: number | undefined,
     /** `read`: it never ran; `endless`: it didn't stop by itself, and run again it would take as long. */
-    readonly kind: 'read' | 'run' | 'endless',
+    readonly kind: 'read' | 'run' | 'endless' | 'outdated',
     readonly logs: string[] = [],
     /** Where exactly, for what can't be read. */
     readonly at?: { line: number; column: number },
@@ -128,6 +157,8 @@ export class NameTaken extends CodeError {
 }
 
 export interface CodeOptions {
+  /** For start only. A plain call always has the interpreter's clock. */
+  clock?: true
   /** Milliseconds for one run. */
   timeout: number
   /** Bytes of what one run gives back and logs; the rest is cut. */
@@ -157,13 +188,6 @@ export interface RunOptions {
   timeout?: number
   signal?: Signal
 }
-/** Code that was read once: each run begins anew and knows nothing of the others. */
-export interface Code {
-  (given: Given, options?: RunOptions): Promise<Run>
-  /** Which line of it an `Error().stack` of the run comes from: the innermost that isn't in what runs before it. */
-  lineIn(stack: string): number | undefined
-}
-
 /** Not `randomUUID`: a page that comes neither by https nor from localhost hasn't got that. */
 export const randomName = () =>
   [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -228,16 +252,11 @@ function lineOf(ast: unknown, name: string, field?: string): number | undefined 
 
 const NO_REGEXP = 'there is no RegExp here: write the expression between slashes'
 
-/** Reads it; throws a `CodeError` when that can't be done. */
-export function codeOf(source: string, options: CodeOptions): Code {
-  return compiled(source, options)
-}
-
 /** A file also needs the names and lines of the text by itself. */
-export function compiled(source: string, options: CodeOptions) {
+export function compiled(source: string, options: CodeOptions, clock?: Clock) {
   const { timeout, most, foreign = false, typescript = false, after = '' } = options
   // A name that no code can know beforehand: it could put something else in its place.
-  const check = `check_${randomName()}`
+  const check = `check_${clock?.data.secret ?? randomName()}`
   const checks = {
     // In the place of the one that makes expressions, also for require and import.
     RegExp: Host.fn(() => {
@@ -282,10 +301,12 @@ export function compiled(source: string, options: CodeOptions) {
   ): Promise<Run> => {
     const { timeout: milliseconds, signal } = options
     const run = runtime({ ...data, ...globalsFor(functions, checkCall) }, milliseconds)
-    const result = await run.execute(whole.value, {
-      runId: randomName(),
-      ...(signal && { signal: signal as AbortSignal }),
-    })
+    const result = clock
+      ? await executeClock(clock, run, whole.value, source, signal as AbortSignal, milliseconds ?? timeout)
+      : await run.execute(whole.value, {
+          runId: randomName(),
+          ...(signal && { signal: signal as AbortSignal }),
+        })
     const logs = [...(result.logs ?? [])]
     if (result.ok) {
       // It says so too when only logs were cut; what is left of a value is longer than allowed by the note at its end.
@@ -329,4 +350,190 @@ function errorOf(
   const line = lineIn(message, around, isOwn ? location.line : undefined)
   const text = message.replace(/\n\s+at .*$/gm, '').replace(/^Error: /, '')
   return new CodeError(text, line, kind, logs, kind === 'read' ? location : undefined)
+}
+
+/** What the host closures know, beside the interpreter's own state. */
+interface Position {
+  secret: string
+  running: boolean
+  count: number
+  shown: number
+}
+
+export interface SavedClock extends Position {
+  state: string
+}
+
+export const broken = () => new CodeError('the saved run is broken: start it again without saved', undefined, 'run')
+const outdated = () =>
+  new CodeError('the host has changed since this run was saved: start it again without saved', undefined, 'outdated')
+const ended = () => new CodeError('the run is over: save it while it is waiting', undefined, 'run')
+
+// Node 24.0 lacks the typed-array base64 methods. Keep each argument list short.
+function encoded(state: Snapshot): string {
+  const bytes = toBytes(state)
+  let text = ''
+  for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192))
+  return btoa(text)
+}
+
+function readState(state: string): Snapshot {
+  try {
+    return fromBytes(Uint8Array.from(atob(state), (letter) => letter.charCodeAt(0))) as Snapshot
+  } catch {
+    throw broken()
+  }
+}
+
+/** One live run. A suspend, whether for save or for a long wait, never ends the host's calls. */
+export class Clock {
+  readonly data: Position
+  readonly initial?: string
+  readonly inFlight = new Set<string>()
+  readonly waiting = new Set<string>()
+  onResume?: (pending: readonly string[]) => void
+  wake?: () => void
+  arm?: () => void
+  capture?: () => Promise<{ saved: SavedClock; pending: readonly string[] }>
+
+  constructor(saved?: SavedClock) {
+    if (saved) {
+      const { state, secret, running, count, shown } = saved
+      if (
+        typeof state !== 'string' ||
+        typeof secret !== 'string' ||
+        !/^[a-f0-9]{32}$/.test(secret) ||
+        typeof running !== 'boolean' ||
+        !Number.isSafeInteger(count) ||
+        count < 0 ||
+        !Number.isSafeInteger(shown) ||
+        shown < 0
+      )
+        throw broken()
+      this.initial = state
+      this.data = { secret, running, count, shown }
+    } else this.data = { secret: randomName(), running: false, count: 0, shown: 0 }
+  }
+
+  open(id: string) {
+    this.waiting.add(id)
+    this.arm?.()
+  }
+
+  finish(id: string) {
+    this.waiting.delete(id)
+    this.wake?.()
+  }
+
+  /** The whole program waits for the next answer or stop, even if another branch was computing. */
+  async wait(signal: AbortSignal) {
+    signal.throwIfAborted()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    const resume = () => resolve()
+    this.wake = resume
+    signal.addEventListener('abort', resume, { once: true })
+    await promise
+    signal.removeEventListener('abort', resume)
+    this.wake = undefined
+  }
+
+  async save() {
+    if (!this.capture) throw ended()
+    try {
+      return await this.capture()
+    } catch (error) {
+      if (error instanceof Runtime.SuspendError)
+        throw new CodeError(`${error.message} Wait for host functions to finish and save again.`, undefined, 'run')
+      throw error
+    }
+  }
+}
+
+/** An ordinary host function can block a suspend until it answers. The interpreter still limits that wait. */
+async function suspend(program: Runtime.Program) {
+  while (true) {
+    try {
+      return await program.suspend()
+    } catch (error) {
+      if (!(error instanceof Runtime.SuspendError) || !error.running.length) throw error
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+  }
+}
+
+async function executeClock(
+  clock: Clock,
+  runtime: Runtime.Runtime,
+  code: Runtime.Script,
+  /** Without what we put around it. */
+  own: string,
+  signal: AbortSignal,
+  timeout: number,
+): Promise<Runtime.Result> {
+  let state = clock.initial === undefined ? undefined : readState(clock.initial)
+  if (clock.initial !== undefined) {
+    const source = state?.header?.sources?.[0]?.code
+    if (typeof source !== 'string') throw broken()
+    if (!source.includes(own))
+      throw new CodeError('the saved run belongs to another file: use its own text or start again', undefined, 'run')
+    // The same file, but what stands around it is from another version of this package, or the host has other options.
+    if (source !== code.code) throw outdated()
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    while (true) {
+      signal.throwIfAborted()
+      const program = state ? runtime.resume(state) : runtime.program(code, { runId: randomName() })
+      // Only a stretch that had a call gets extra time. Arm once, also for a call still open on resume.
+      const limit = state?.header.limits?.timeoutMs ?? timeout
+      const at = performance.now() + 0.8 * limit
+      let putAway = false
+      const pause = () => {
+        putAway = true
+        void suspend(program).catch(() => {
+          // A state that cannot be saved still has the interpreter's own timeout.
+        })
+      }
+      clock.arm = () => {
+        clock.arm = undefined
+        const left = at - performance.now()
+        if (left > 0) timer = setTimeout(pause, left)
+        else pause()
+      }
+      if (clock.waiting.size) clock.arm()
+      const step = program.run({ signal }).then((result) => {
+        if (result.ok !== 'suspended') return result
+        const { header } = result.state
+        const pending = [...clock.inFlight]
+        clock.inFlight.clear()
+        const next = { ...result.state, header: { ...header, budget: { activeMs: 0 } } }
+        const data = { ...clock.data }
+        return { next, pending, save: () => ({ saved: { ...data, state: encoded(next) }, pending }) }
+      })
+      clock.capture = async () => {
+        await suspend(program)
+        const out = await step
+        if (!('save' in out)) throw ended()
+        return out.save()
+      }
+      const out = await step
+      clearTimeout(timer)
+      timer = undefined
+      clock.arm = undefined
+      if (!('next' in out)) return out
+      state = out.next
+      clock.capture = async () => out.save()
+      // An answer in flight at suspension must reach the VM before we wait for another one.
+      if (putAway && clock.waiting.size && out.pending.every((id) => clock.waiting.has(id))) await clock.wait(signal)
+      clock.onResume?.(out.pending)
+    }
+  } catch (error) {
+    if (!(error instanceof SnapshotError)) throw error
+    if (/another psychoscript build|other bytecode|format .* is not/.test(error.message)) throw outdated()
+    throw broken()
+  } finally {
+    clearTimeout(timer)
+    clock.arm = undefined
+    clock.capture = undefined
+  }
 }

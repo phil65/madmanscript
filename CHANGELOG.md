@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+- **Breaking** — `run.save()` now returns `Promise<SavedRun>`. Use `await run.save()`. Runs saved by 0.4 still replay.
+- Tools receive `{ id, signal }` as a second argument. Functions taking only the input still work. New saves keep
+  the original tool names across changes to the host's tools. A missing tool throws when called.
+- `clock: true` lets files use the clock and chance. A waiting run then saves the interpreter's state and resumes
+  with just its open events. A long wait can pause the whole run, so timers may fire late. A different interpreter
+  build gives the new `CodeError` kind `outdated`. A mismatched clock setting says which one the save needs.
+- `codeOf(text, options).start(…)` lets bare programs talk, with replay by default or saved state with `clock: true`.
+  It accepts `log` like `file.start`. Plain calls keep their clock.
+
 ## [0.4.0] - 2027-01-02
 
 - `log` for `make` and `start`: what the program wrote with `console`.

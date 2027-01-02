@@ -63,17 +63,26 @@ Only for files that do something, and only inside of the function. Where the hos
   when nobody wants to answer. Always handle `null`. Without fields it is a yes (`{}`) or no (`null`).
 - `const status = show('Looking …')`, later `status.update('Found 3')`: a text (Markdown) or data. It doesn't wait.
 - `await tools.name(input)`: a tool of the host, with one input. It throws when it fails or is declined. Always `await` it.
+  A saved run keeps its original tool names. If a tool has since gone away, calling it throws an error you can catch.
 
 Fields are written like options, but may be free texts (`minLength`, `maxLength`, `format: 'date' | 'email' | 'uri'`),
 lists of choices (`{ type: 'array', items: { type: 'string', enum: […] } }`), have no default, or be `optional: true`.
 
-The program may be run again from its start with the answers it had. So decide only by the input, the options, the dice and
+By default the program may be run again from its start with the answers it had. So decide only by the input, the options, the dice and
 what you were told: then it goes the same way.
+
+## When the host allows the clock
+
+With `clock: true` you can use `Date`, `Math.random()`, `crypto.randomUUID()`, `crypto.getRandomValues`,
+`AbortSignal` and `AbortController`. The interpreter supplies `Math` without rounding and compares texts with its own
+`localeCompare`. The named dice still work. The host can save your place while you wait. A time you took before
+`await ask(…)` stays the same, and `Date.now()` afterwards includes the time spent waiting.
+While a question or tool call is open the whole program may pause, so `AbortSignal.timeout` can fire late.
 
 ## What isn't there
 
 - No `import` and no `require`: all it needs is in the file. `import type` is fine, types are left out.
-- No clock, no `Math.random`, no timers, no network, no files.
+- No network, files or `setTimeout`. The clock and `Math.random` need the host’s permission.
 - No `enum`, decorators or `#private` fields; no `RegExp(…)`: write the expression between slashes.
 - Nothing is kept between calls.
 
