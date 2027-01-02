@@ -56,3 +56,5 @@
   host, and `make` and `start` hold it to that. `file.input`, `file.gives` and `file.globals`.
 - `src/graph.ts`: files joined to a graph that is checked before anything runs, in workers and with a store for results. Not published.
 - `file.together`, and `batch` when a graph runs: many small results from one start.
+- `packages/decide`: browser-safe, zero-dependency semantic combinators over decision models (`filter`, `findBest`, `rank`,
+  `route`, `tournament`, `improve`, and low-level primitives). Not published.
