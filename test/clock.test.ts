@@ -368,3 +368,26 @@ test('with tools only, ask and show are free for the program and for a tool', as
     expect(await code.start({ saved, tools: { ask: () => 4 } }).result).toBe(5)
   }
 })
+
+test('saved and stopped in one step, the program does nothing more here', async () => {
+  for (const options of [limits, clock])
+    for (const spin of [0, 1000, 10_000, 100_000]) {
+      const text = `const p = tools.wait(); let n = 0; await tools.quick(); for (let i = 0; i < ${spin}; i++) n++
+        await tools.next(n); return await p`
+      let here = 0
+      let saving = 0
+      const code = codeOf(text, { ...options, timeout: 5000 })
+      const saved = Promise.withResolvers<SavedRun>()
+      const quick = () => void setImmediate(() => ((saving = here), saved.resolve(run.save({ stop: true }))))
+      const run = code.start({ tools: { wait: () => new Promise(() => {}), quick, next: () => void here++ } })
+      const state = JSON.parse(JSON.stringify(await saved.promise)) as SavedRun
+      await expect(run.result).rejects.toThrow('stopped')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(here).toBe(saving)
+      const next = code.start({ saved: state, tools: { wait: () => 'done', quick, next: () => null } })
+      expect(await next.result).toBe('done')
+    }
+  const over = codeOf('return 1', clock).start()
+  await over.result
+  await expect(over.save({ stop: true })).rejects.toThrow('the run is over')
+})

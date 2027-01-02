@@ -399,6 +399,8 @@ export class Clock {
   onResume?: (pending: readonly string[]) => void
   wake?: () => void
   arm?: () => void
+  /** The run goes on elsewhere: from its next suspend on nothing of it runs here. */
+  leaving = false
   capture?: () => Promise<{ saved: SavedClock; pending: readonly string[] }>
 
   constructor(saved?: SavedClock) {
@@ -442,11 +444,16 @@ export class Clock {
     this.wake = undefined
   }
 
-  async save() {
+  async save(leave = false) {
     if (!this.capture) throw ended()
+    this.leaving ||= leave
     try {
       return await this.capture()
     } catch (error) {
+      if (leave) {
+        this.leaving = false
+        this.wake?.()
+      }
       if (error instanceof Runtime.SuspendError)
         throw new CodeError(`${error.message} Wait for host functions to finish and save again.`, undefined, 'run')
       throw error
@@ -530,6 +537,7 @@ async function executeClock(
       clock.capture = async () => out.save()
       // An answer in flight at suspension must reach the VM before we wait for another one.
       if (putAway && clock.waiting.size && out.pending.every((id) => clock.waiting.has(id))) await clock.wait(signal)
+      while (clock.leaving) await clock.wait(signal)
       clock.onResume?.(out.pending)
     }
   } catch (error) {

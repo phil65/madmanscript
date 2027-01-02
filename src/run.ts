@@ -90,7 +90,8 @@ export interface Run {
   answer(id: string, value?: unknown): AnswerFault[]
   /** No answer: `ask` gives null, a call fails. */
   decline(id: string): void
-  save(): Promise<SavedRun>
+  /** `stop`: it goes on elsewhere, and nothing of it runs here after what was saved. If it can't be saved, it isn't stopped. */
+  save(options?: { stop?: boolean }): Promise<SavedRun>
   stop(): void
 }
 
@@ -449,12 +450,18 @@ function talking(
       const call = openCall(id)
       if (call.fields || call.go) finish(call, { declined: true })
     },
-    save: async () => {
+    save: async ({ stop = false } = {}) => {
       const reply = ({ id, name, input, outcome }: Call): Reply => ({ id, name, input, ...outcome! })
-      if (!clock) return { version: 0, tools: names, calls: done.map(reply) }
-      const { saved, pending } = await clock.save()
+      const end = () => stop && stopped.abort(new Error('stopped'))
+      if (!clock) {
+        const calls = done.map(reply)
+        end()
+        return { version: 0, tools: names, calls }
+      }
+      const { saved, pending } = await clock.save(stop)
       // Only answers the host already gave but the suspended interpreter still waits for.
       const sent = done.filter(({ id }) => pending.includes(id)).map(reply)
+      end()
       return { version: 1, ...saved, tools: names, calls: sent }
     },
     stop: () => stopped.abort(new Error('stopped')),
