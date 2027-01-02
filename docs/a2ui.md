@@ -17,6 +17,9 @@ if (action.name === 'answer') run.answer(action.surfaceId, answerIn(fields, acti
 if (action.name === 'decline') run.decline(action.surfaceId)
 ```
 
+For number and integer fields, `answerIn` treats whitespace alone as an empty answer. A required field without a
+default then reports a missing answer. Enter `0` to send zero.
+
 Every question gets a form this way, without the program knowing of A2UI. A program can also bring its own surface as
 `view`; hosts that can't draw one ignore it. `data` is then what the surface is bound to, and `update` changes only that:
 
