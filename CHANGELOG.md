@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-02
+
 - `log` for `make` and `start`: what the program wrote with `console`.
 - `dice.chance(name)` is true half of the time; without a share it was never true.
 
