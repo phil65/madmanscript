@@ -28,7 +28,15 @@
       "types": "./dist/declared.d.ts",
       "import": "./dist/declared.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./pictures": {
+      "types": "./dist/pictures.d.ts",
+      "import": "./dist/pictures.js"
+    },
+    "./canvas": {
+      "types": "./dist/canvas.d.ts",
+      "import": "./dist/canvas.js"
+    }
   },
   "files": [
     "dist",
@@ -39,7 +47,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun build src/index.ts src/declared.ts --splitting --outdir dist --root src --target browser --format esm --packages external --dts",
+    "build": "rm -rf dist && bun build src/index.ts src/declared.ts src/pictures.ts src/canvas.ts --splitting --outdir dist --root src --target browser --format esm --packages external --dts",
     "typecheck": "bun check --no-script",
     "lint": "bun lint --no-script --max-warnings=0 src test scripts examples packages",
     "fmt": "bun fmt --no-script src test scripts examples packages",

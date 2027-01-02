@@ -59,7 +59,7 @@ bun examples/terminal.ts examples/trip.ask.ts --step
 ```
 
 **Contents:** [The file](#the-file) · [Opening](#opening-a-file) · [Making data](#making-data-make) ·
-[Talking](#talking-start) · [MCP](#mcp) · [Errors](#errors) · [Smaller pieces](#smaller-pieces) ·
+[Talking](#talking-start) · [Pictures](#pictures) · [MCP](#mcp) · [Errors](#errors) · [Smaller pieces](#smaller-pieces) ·
 [Limits](#limits) · [Not there yet](#not-there-yet)
 
 ## The file
@@ -83,6 +83,7 @@ What is there inside:
 | your `functions` | what the host lets it call | everywhere, or just inside the function with `during` |
 | `ask(message, fields?, { view }?)` | waits for an answer; gives the values, or `null` when declined | `start` |
 | `show(data, { view }?)` | shows something and goes on; `.update(data)` changes it | `start` |
+| `sheet(pictures, options?)` | makes a picture of several pictures | `start` with `pictures` |
 | `tools.name(input)` | calls a tool of the host and waits | `start` |
 
 No imports, network or files. By default there is no clock or `Math.random` either.
@@ -221,6 +222,7 @@ const run = file.start(input, { set, seed, timeout, tools, confirm, on, log, sav
 | `confirm` | `(name, input) => boolean`: which calls wait for a yes. `() => true` is going step by step |
 | `on` | gets every event |
 | `log` | gets all the console lines once on success, if there are any. A failure carries them in `CodeError.logs` |
+| `pictures` | keeps images for [pictures and sheets](#pictures) in this run |
 | `saved` | goes on with a saved run |
 
 | On the run | |
@@ -231,6 +233,55 @@ const run = file.start(input, { set, seed, timeout, tools, confirm, on, log, sav
 | `run.turn()` | for hosts that take turns: resolves with all open questions once the program only waits, with `[]` when it is over |
 | `run.save()` | a `Promise<SavedRun>` of plain JSON. The run stays live, `save({ stop: true })` ends it here in the same step |
 | `run.stop()` | ends it |
+
+### Pictures
+
+A tool can give the program a picture. The program can show it, pass it to another tool, put several on a sheet or
+return it. Only a small object such as `{ picture: '…', width: 800, height: 600, mimeType: 'image/png' }` enters the
+program and counts towards `most`. The host keeps the encoded bytes.
+
+```ts
+import { openFile } from 'madmanscript'
+import { Pictures } from 'madmanscript/pictures'
+import { drawCanvas } from 'madmanscript/canvas'
+
+const file = await openFile(`export default async () => {
+  const views = await tools.views()
+  return [await sheet(views.slice(1, 7), { title: 'Six views' }), 'I left out the first and last.']
+}`, { timeout: 2000, most: 10_000 })
+
+// Each image has bytes, mimeType, width and height.
+const pictures = new Pictures(drawCanvas)
+const tools = { views: () => images.map(image => pictures.add(image)) }
+const [page, sentence] = await file.start(null, { pictures, tools }).result as [unknown, string]
+const { bytes, mimeType } = pictures.get(page)
+```
+
+- Give each run its own `new Pictures(draw)`. The second argument of a tool also has `pictures`. Call
+  `pictures.add({ bytes, mimeType, width, height })` with a `Uint8Array` and the dimensions after rotation.
+  Treat the bytes as read only. `pictures.get(handle)` returns those four fields and `sheet`, a boolean.
+  `pictures.size` counts bytes. One run holds at most 1,000 pictures and 100 million encoded bytes.
+- A handle is an object whose `picture` starts with `picture-` (`isPicture(value)`). Pass it whole, with all its fields
+  unchanged. Other data may have a field of that name.
+  `pictures.check(value)` checks even nested handles. The run does this for tools, shows and the final result.
+  The run calls `pictures.begin` to bind the store to its save. **Keep the same store with the saved run**.
+  The save holds a name for the store and the handles. A missing store after the first picture means starting over.
+  Both replay and clock saves remember a completed sheet as a call named `<sheet>`. It needs no confirmation.
+- `await pictures.sheet(handles, options)` works on the host too. A single page gives a `Picture`. Several give a list
+  with `first` and `last` on each handle. See [the options and model limits](docs/files.md#pictures).
+- For layout alone, import `planSheet` from `madmanscript/pictures`. Give it a list of `Size` objects
+  (`width` and `height`) and optional `SheetOptions`. It returns a list of `SheetPlan` at delivery size.
+  Each plan gives `width`, `height`, `background`, `ink`, optional `title` and `cells`. Each `Cell` has the
+  original zero-based `index`, the rectangle `source` to take, the destination `x`, `y`, `width`, `height` in
+  pixels from the top left and an optional `label`. Title and label are `Caption` rectangles with `text` and
+  `font` in pixels.
+- A `Draw` function takes `(plan, bytesOf)` and returns a promise of `Encoded` (`{bytes, mimeType}`).
+  Read a cell with `bytesOf(cell.index)`. Call `await shorten(text, width, measure)` with a function that measures a
+  string in the chosen font, synchronously or asynchronously. Both supplied painters keep PNG up to `smallPng`
+  (500,000 bytes), then try JPEG up to `mostBytes` (3,500,000 bytes).
+- `drawCanvas` uses a page's canvas, `createImageBitmap` and the browser's sans-serif font. In the repository,
+  [the MCP package](packages/mcp-sandbox/README.md#pictures) supplies `draw` for servers. Neither drawing library
+  loads with the main entry. Both `madmanscript/pictures` and `madmanscript/canvas` work without the interpreter.
 
 ### Events
 
@@ -343,7 +394,7 @@ types, `foreign` to guard regular expressions, and `before` (one line) and `afte
 takes `{ functions?, data? }` and optionally `{ timeout?, signal? }`. A cut result has `cut: true`. `run.lineIn(stack)`
 finds the first line of the program in a stack.
 
-For a bare program that talks, use `codeOf(text, options).start({ tools, on, confirm, saved, functions, data, log })`.
+For a bare program that talks, use `codeOf(text, options).start({ tools, on, confirm, saved, pictures, functions, data, log })`.
 All fields are optional. This gives the same `FileRun` and accepts the same `log` callback as `file.start`. Its `result` is the value the program
 returns. Here the regular expression guard is on unless you set `foreign: false` (for a process you can kill), and the same rules as for files apply, including replay by
 default. Set `clock: true` in `codeOf` to allow the clock in `start`, and `talk: false` if nobody is there to answer: then there is no

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Programs can show, return and pass pictures between tools and use `await sheet(pictures, options)`. Hosts get `Pictures`, `planSheet` and a canvas painter in separate entries. The MCP sandbox draws sheets on the server.
+
 ## [0.6.1] - 2027-01-02
 
 - `run.save({ stop: true })` saves and ends the run in one step. With `save()` and then `stop()`, a program that computes beside
