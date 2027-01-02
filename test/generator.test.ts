@@ -49,9 +49,9 @@ export const other = 'after'`
   test('has dice by name', async () => {
     const text = `export default (_, dice) => [
       dice.between('half', 2, 4), dice.whole('low', 1, 6), dice.whole('high', 1, 6), dice.pick('half', ['a', 'b', 'c']),
-      dice.chance('half', 0.5), dice.chance('half', 0.51),
+      dice.chance('half', 0.5), dice.chance('half', 0.51), dice.chance('low'),
     ]`
-    expect(await make(text)).toEqual([3, 1, 6, 'b', false, true])
+    expect(await make(text)).toEqual([3, 1, 6, 'b', false, true, true])
     expect(await says('export default (_, dice) => {\n  return dice.between(2, 4) + dice.pick(["a"])\n}')).toEqual([
       expect.stringContaining('a name of its own for each decision'),
       2,

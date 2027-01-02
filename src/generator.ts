@@ -117,7 +117,7 @@ const DICE = oneLine(`(roll => ({
     between: (name, from, to) => from + (to - from) * roll(name),
     whole: (name, from, to) => from + Math.floor(roll(name) * (to - from + 1)),
     pick: (name, list) => list[Math.floor(roll(name) * list.length)],
-    chance: (name, share) => roll(name) < share,
+    chance: (name, share = 0.5) => roll(name) < share,
   }))`)
 
 /**
