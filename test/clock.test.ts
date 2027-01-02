@@ -350,3 +350,21 @@ test('the wrong kind of save says how to open it', async () => {
   expect(() => plain.start({ saved })).toThrow('saved with a clock: set clock: true')
   expect(() => timed.start({ saved: { version: 0, calls: [] } })).toThrow('saved without a clock: omit clock')
 })
+
+test('with tools only, ask and show are free for the program and for a tool', async () => {
+  for (const options of [limits, clock]) {
+    const quiet = { ...options, talk: false as const }
+    const own = codeOf('const ask = 1; const show = 2; return ask + show + (await tools.ask({ n: 3 }))', quiet)
+    expect(await own.start({ tools: { ask: (input) => (input as { n: number }).n } }).result).toBe(6)
+    await expect(codeOf("await ask('Go?')", quiet).start().result).rejects.toThrow("Unknown identifier 'ask'")
+
+    const work = Promise.withResolvers<number>()
+    const begun = Promise.withResolvers<void>()
+    const code = codeOf('return 1 + (await tools.ask({ n: 3 }))', quiet)
+    const first = code.start({ tools: { ask: () => (begun.resolve(), work.promise) } })
+    await begun.promise
+    const saved = JSON.parse(JSON.stringify(await first.save())) as SavedRun
+    first.stop()
+    expect(await code.start({ saved, tools: { ask: () => 4 } }).result).toBe(5)
+  }
+})
