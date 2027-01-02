@@ -130,9 +130,8 @@ psychoscript, used by all their libraries. Graphs, A2UI and `packages/mcp-sandbo
    Its agent programs get functions, `lazy` and `prepared`. A house program names its functions in `during` and gets them on `make`.
 3. **contexter**: CAD scripts first, for they never wait and always give the same; then `.script.ts`. From there come reading `input`
    without running the file, and changing a default in the source. Its tools, credits, approvals, tasks and killable processes stay there.
-4. **Waiting, both ways.** contexter saves the interpreter's state: small, but only the same psychoscript goes on with it. We run again with
-   the answers: that outlives an update, but keeps every answer, and allows no clock. The core should offer both; a clock could be
-   recorded like an answer.
+4. **Waiting, both ways**, for contexter's scripts: saving the interpreter's state where a program may use the clock, running again as
+   today where it may not. Proposal: [waiting.md](waiting.md).
 5. psychoscript 0.23: nothing in it for us (run ids for namespaces and sessions; a saved run that misses a durable function fails and no
    longer hangs).
 6. Host-bound capabilities for secrets (`needs` / connections without exposing keys to programs): [docs/secrets.md](secrets.md).
