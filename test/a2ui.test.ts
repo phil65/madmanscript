@@ -56,6 +56,25 @@ describe('a question as a surface', () => {
     ])
   })
 
+  test('leaves blank numeric answers missing and keeps explicit zeroes', () => {
+    const fields: Fields = {
+      count: { type: 'integer' },
+      price: { type: 'number', optional: true },
+      note: { type: 'string' },
+    }
+    const blank = answerIn(fields, { count: '   ', price: ' \t ', note: ' ' })
+    expect(answerFor(fields, blank)).toEqual({
+      answer: { note: ' ' },
+      faults: [{ field: 'count', message: 'count is missing' }],
+    })
+    expect(answerIn(fields, { count: ' 0 ', price: '0' })).toEqual({ count: 0, price: 0 })
+  })
+
+  test('only converts fields declared on the form', () => {
+    const fields: Fields = Object.create({ count: { type: 'integer' } })
+    expect(answerIn(fields, { count: '7' })).toEqual({ count: '7' })
+  })
+
   test("may be the program's own", () => {
     const view = [{ id: 'root', component: 'Text', text: 'mine' }]
     expect(ask({}, view)).toMatchObject([{ createSurface: { components: view } }])

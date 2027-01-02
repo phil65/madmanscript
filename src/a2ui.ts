@@ -121,7 +121,15 @@ export function answerIn(fields: Fields, context: Readonly<Record<string, unknow
     if (value === '' || value === null) return undefined
     if (field?.type === 'string' && 'enum' in field && Array.isArray(value)) return value[0]
     const isNumber = (field?.type === 'number' || field?.type === 'integer') && typeof value === 'string'
-    return isNumber && Number.isFinite(Number(value)) ? Number(value) : value
+    if (!isNumber) return value
+    if (!value.trim()) return undefined
+    const number = Number(value)
+    return Number.isFinite(number) ? number : value
   }
-  return Object.fromEntries(Object.entries(context).map(([name, value]) => [name, read(fields[name], value)]))
+  return Object.fromEntries(
+    Object.entries(context).map(([name, value]) => [
+      name,
+      read(Object.hasOwn(fields, name) ? fields[name] : undefined, value),
+    ]),
+  )
 }
